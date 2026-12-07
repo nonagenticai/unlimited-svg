@@ -49,7 +49,7 @@ the 202 is the number of jobs waiting at that moment, this one included.
 | `DEMO_QUEUE_DEPTH` | `4` | waiting jobs accepted before `queue_full` |
 | `DEMO_JOBS_PER_IP_HOUR` | `3` | submissions per client IP per hour |
 | `DEMO_RESULT_TTL_S` | `900` | how long a finished job is readable |
-| `DEMO_HOST_URL` | `http://unlimited-svg.internal:9213` | the one-render host |
+| `DEMO_HOST_URL` | `http://127.0.0.1:9213` | the one-render host |
 | `DEMO_MAX_TOKENS` | `30000` | token budget forwarded as `?max_tokens=` |
 | `DEMO_REQUEST_TIMEOUT_S` | `900` | one host render's ceiling |
 | `DEMO_MAX_UPLOAD_BYTES` | `10485760` | largest accepted image |

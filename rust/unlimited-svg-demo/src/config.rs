@@ -27,7 +27,7 @@ pub const DEFAULT_JOBS_PER_IP_HOUR: u32 = 3;
 /// How long a finished (or abandoned queued) job is readable.
 pub const DEFAULT_RESULT_TTL: Duration = Duration::from_secs(15 * 60);
 /// The demo host: the Rust front from `unlimited-svg-server`, in-cluster.
-pub const DEFAULT_HOST_URL: &str = "http://unlimited-svg.internal:9213";
+pub const DEFAULT_HOST_URL: &str = "http://127.0.0.1:9213";
 /// A full diagram at the host's default budget.
 pub const DEFAULT_MAX_TOKENS: u32 = 30_000;
 /// The host's own ceiling for one render; the queue worker never outlives it.
