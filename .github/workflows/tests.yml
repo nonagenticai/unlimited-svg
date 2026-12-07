@@ -75,7 +75,7 @@ jobs:
         with:
           version: "0.9.5"
 
-      - name: Install (no MLX: it is a macOS extra)
+      - name: "Install (no MLX: it is a macOS extra)"
         working-directory: engine
         run: uv sync --frozen --extra dev
 
