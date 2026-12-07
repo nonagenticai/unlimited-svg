@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["unlimited-svg-server"]
+members = ["unlimited-svg-server", "unlimited-svg-demo"]
 
 [workspace.package]
 edition = "2024"
