@@ -1,0 +1,5 @@
+# Keep the build context to source: never ship the local build output or git
+# metadata into the daemon.
+.git
+**/target
+target

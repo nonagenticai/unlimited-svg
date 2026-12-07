@@ -1,0 +1,40 @@
+# syntax=docker/dockerfile:1
+#
+# Container image for the public demo front, `unlimited-svg-demo` (the async
+# queue in front of the render host). The cluster nodes are linux/arm64; this
+# builds natively on an arm64 builder and under buildx/QEMU elsewhere (the
+# image workflow sets QEMU up). The whole `rust/` workspace is copied because
+# `-p` still has to resolve every member's manifest; only the demo crate is
+# built.
+
+# ---- build ----------------------------------------------------------------
+FROM rust:1.100-bookworm AS builder
+
+WORKDIR /src
+COPY rust ./rust
+
+WORKDIR /src/rust
+# --locked: the committed Cargo.lock is the exact dependency set that ships.
+RUN cargo build --release --locked -p unlimited-svg-demo
+
+# ---- runtime --------------------------------------------------------------
+FROM debian:bookworm-slim AS runtime
+
+# CA roots are here for any future HTTPS host; the demo talks plain HTTP to the
+# in-cluster render host by default. libgcc-s1 is the shared unwinder the Rust
+# std runtime links against, so the binary can actually start.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates libgcc-s1 \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 10001 demo \
+    && useradd --uid 10001 --gid demo --no-create-home --shell /usr/sbin/nologin demo
+
+COPY --from=builder /src/rust/target/release/unlimited-svg-demo /usr/local/bin/unlimited-svg-demo
+
+# Never run as root. The demo writes nothing to disk (logs go to stdout).
+USER 10001:10001
+
+# Public demo port (see rust/unlimited-svg-demo/src/config.rs DEFAULT_PORT).
+EXPOSE 9214
+
+ENTRYPOINT ["/usr/local/bin/unlimited-svg-demo"]
