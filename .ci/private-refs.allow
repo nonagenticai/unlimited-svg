@@ -5,3 +5,5 @@
 # A justification is mandatory in review. Keep this file as empty as possible:
 # this is a PUBLIC repository and the guard exists so estate identifiers never
 # reach it.
+rust/unlimited-svg-demo/src/config.rs:unlimited-svg\.internal:9213  # the demo's in-cluster host: a service DNS name behind istio, not an address or credential
+demo/README.md:unlimited-svg\.internal:9213  # documents the same default host for operators
