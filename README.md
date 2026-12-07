@@ -1,0 +1,76 @@
+# unlimited-svg
+
+An HTTP service that turns a raster image into an editable SVG, using
+[Unlimited-SVG](https://huggingface.co/baidu/Unlimited-SVG) — a 3B-parameter
+DeepSeek-VL2-family model that emits SVG tokens autoregressively — running on
+Apple Silicon through [MLX](https://github.com/ml-explore/mlx).
+
+Two processes, one socket:
+
+```
+client ──HTTP──> unlimited-svg-server (Rust, public port)
+                       │  queue (one render at a time), readiness, timeouts
+                       └──loopback──> engine (Python + MLX, weights resident)
+```
+
+The Rust front owns the public interface and the engine's lifecycle; the engine
+binds loopback only, so the model's socket is never exposed. This is the same
+split the other MLX hosts in this estate use.
+
+## API
+
+| route | meaning |
+|---|---|
+| `GET /health` | `{"status":"ok","loaded":bool}` — always 200; `loaded` is the signal |
+| `GET /health/ready` | 200 when the weights are resident, 503 while loading |
+| `GET /health/live` | 200 while the process runs |
+| `POST /api/svg?max_tokens=30000&temperature=0` | body = image bytes (**raw** or `multipart/form-data` with a `file` part) |
+
+A render answers:
+
+```json
+{"svg": "<svg …>", "bytes": 28714, "seconds": 85.1}
+```
+
+One render runs at a time. A second request queues and answers `504` if the wait
+exceeds `UNLIMITED_SVG_QUEUE_TIMEOUT_S`.
+
+## Configuration
+
+| variable | default | meaning |
+|---|---|---|
+| `UNLIMITED_SVG_PORT` | `9213` | public listen port |
+| `UNLIMITED_SVG_ENGINE_PORT` | `19213` | loopback port for the engine |
+| `UNLIMITED_SVG_ENGINE_BIN` | `/usr/bin/python3` | interpreter that runs the engine |
+| `UNLIMITED_SVG_ENGINE_SCRIPT` | `engine` | engine entry point passed to the interpreter |
+| `UNLIMITED_SVG_ENGINE_SPAWN` | `1` | `0` supervises nothing (external engine) |
+| `UNLIMITED_SVG_READY_TIMEOUT_S` | `900` | how long a load may take before it is logged |
+| `UNLIMITED_SVG_REQUEST_TIMEOUT_S` | `900` | one render's ceiling |
+| `UNLIMITED_SVG_QUEUE_TIMEOUT_S` | `1800` | how long a request may wait for the slot |
+| `UNLIMITED_SVG_MAX_UPLOAD_BYTES` | `33554432` | largest accepted image |
+
+## Build and run
+
+```bash
+cargo build --release --manifest-path rust/Cargo.toml
+uv sync --extra mlx --project engine          # Apple Silicon only
+UNLIMITED_SVG_ENGINE_BIN="$PWD/engine/.venv/bin/python" \
+UNLIMITED_SVG_ENGINE_SCRIPT="$PWD/engine" \
+  ./rust/target/release/unlimited-svg-server
+```
+
+The weights are `anionex/Unlimited-SVG-MLX-Q8` (~3.3 GiB, Q8 affine). Set
+`HF_HUB_OFFLINE=1` once they are cached: a request must never reach the hub.
+
+## Tests
+
+```bash
+cargo test --manifest-path rust/Cargo.toml   # the front, against a stub engine
+uv run --project engine pytest -q            # the engine, against a model double
+```
+
+The engine's contract tests need no MLX, so they run on any platform.
+
+## License
+
+Apache-2.0. The model is MIT (`baidu/Unlimited-SVG`, weights by `anionex`).

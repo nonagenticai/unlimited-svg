@@ -1,0 +1,7 @@
+# Allowlist for scripts/ci/no-private-refs.sh — one rule per line:
+#
+#     path/glob:ere-pattern  # why this line is safe to publish
+#
+# A justification is mandatory in review. Keep this file as empty as possible:
+# this is a PUBLIC repository and the guard exists so estate identifiers never
+# reach it.

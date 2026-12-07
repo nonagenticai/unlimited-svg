@@ -1,0 +1,29 @@
+# Compile gate without a local compiler: format and clippy on a GitHub-hosted
+# runner, through the estate's shared reusable workflow (archetype-first — this
+# file is a caller, not a copy of the steps).
+#
+# It is NOT a second CI: it runs no test suite, writes no required status, and
+# never saves the dependency cache — it borrows the cache `tests.yml` produces.
+name: preflight
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - 'issue/**'
+      - 'lane/**'
+      - 'slice/**'
+
+concurrency:
+  group: preflight-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  preflight:
+    uses: nonagenticai/ci-workflows/.github/workflows/rust-preflight.yml@d2ae87a417b00013838ba18841cdd1642b83fb89
+    with:
+      working_directory: rust
+      cache_shared_key: rust

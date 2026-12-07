@@ -1,0 +1,6 @@
+# One Rust toolchain for this repo, everywhere: the same release the PR CI
+# installs. Pin it locally too, so every host and worktree compiles what ships.
+[toolchain]
+channel = "1.100.0"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

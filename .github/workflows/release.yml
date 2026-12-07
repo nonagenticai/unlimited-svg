@@ -1,0 +1,67 @@
+name: Release
+
+# The artifact only runs on Apple Silicon with MLX and Metal, so this is the one
+# workflow that needs a macOS runner. The repository is public, so standard
+# GitHub-hosted runners (including macOS) cost nothing.
+#
+# A tag `v*` produces:
+#   unlimited-svg-server-vX.Y.Z-aarch64-apple-darwin.tar.gz  (+ .sha256)
+# The tarball contains the binary and the engine package; the engine's Python
+# environment is provisioned on the host (see deploy/README.md), because MLX
+# wheels are tied to the interpreter and the device, not to this build.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - name: Install the pinned toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.100.0"
+          components: rustfmt, clippy
+
+      - name: Build (aarch64-darwin)
+        working-directory: rust
+        run: cargo build --release --locked -p unlimited-svg-server
+
+      - name: Assemble the bundle
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME:-dev}"
+          stage="unlimited-svg-server-${version}-aarch64-apple-darwin"
+          mkdir -p "$stage/engine"
+          cp rust/target/release/unlimited-svg-server "$stage/"
+          cp -R engine/unlimited_svg_engine engine/pyproject.toml "$stage/engine/"
+          cp deploy/README.md "$stage/deploy-README.md"
+          tar czf "$stage.tar.gz" "$stage"
+          shasum -a 256 "$stage.tar.gz" > "$stage.tar.gz.sha256"
+
+      - name: Publish
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release create "$GITHUB_REF_NAME" \
+            --title "$GITHUB_REF_NAME" \
+            --generate-notes \
+            ./*-aarch64-apple-darwin.tar.gz ./*-aarch64-apple-darwin.tar.gz.sha256
+
+      - name: Keep the artifacts of a manual run
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: unlimited-svg-server-aarch64-apple-darwin
+          path: |
+            ./*-aarch64-apple-darwin.tar.gz
+            ./*-aarch64-apple-darwin.tar.gz.sha256
