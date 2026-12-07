@@ -35,9 +35,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # The hosted runner is amd64; the cluster is arm64, so the build runs
-      # under QEMU emulation.
-      - name: Set up QEMU (arm64 emulation)
+      # The k3s nodes are amd64 (verified: every node reports architecture
+      # amd64); arm64 is built too so the same image serves an Apple-Silicon
+      # host. QEMU supplies the non-native half.
+      - name: Set up QEMU (multi-arch emulation)
         uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
 
       - name: Set up Buildx
@@ -55,7 +56,7 @@ jobs:
         with:
           context: .
           file: ./Dockerfile.demo
-          platforms: linux/arm64
+          platforms: linux/amd64,linux/arm64
           # main push -> latest; tag push -> the tag name; a dispatch on a
           # non-main ref builds without pushing (never publish untested work).
           push: ${{ github.ref_type == 'tag' || github.ref_name == 'main' }}
