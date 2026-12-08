@@ -6,32 +6,64 @@ not have.
 
 ## Layout on the host
 
+The release tarball has exactly this shape, so extraction is the upgrade:
+
 ```
 <host>/unlimited_svg/
-  unlimited-svg-server        # from the release tarball
-  engine/                     # from the release tarball (Python package)
+  unlimited-svg-server        # the front (owns the public port)
+  engine/                     # the Python engine the front supervises
+    __main__.py
+    README.md
+    pyproject.toml
+    uv.lock
+    unlimited_svg_engine/
+  deploy/
+    start.sh                  # exports the config and execs the binary
+    README.md
   .venv/                      # created on the host, with MLX
-  start.sh                    # exports the config and execs the binary
 ```
+
+```bash
+mkdir -p ~/Movies/unlimited_svg
+tar -xzf unlimited-svg-server-vX.Y.Z-aarch64-apple-darwin.tar.gz \
+  --strip-components=1 -C ~/Movies/unlimited_svg
+```
+
+An existing `.venv/` is left untouched by this extraction.
 
 ## One-time provision
 
 ```bash
+cd ~/Movies/unlimited_svg
 uv venv --python 3.12 .venv
-uv pip install --python .venv/bin/python --extra mlx -e engine
+UV_PROJECT_ENVIRONMENT="$PWD/.venv" uv sync --project engine --frozen --extra mlx
 ```
 
-Weights are fetched once by the engine's first load and then cached; the unit
-sets `HF_HUB_OFFLINE=1` so a later request never waits on the hub.
+With a venv that already carries the MLX stack, the source tree needs no
+install at all: `UNLIMITED_SVG_ENGINE_SCRIPT=<app>/engine` makes `python engine`
+import `unlimited_svg_engine` from beside `engine/__main__.py`.
+
+Weights are fetched once by the engine's first load and then cached;
+`start.sh` sets `HF_HUB_OFFLINE=1` so a later request never waits on the hub.
 
 ## launchd
 
-A unit with `RunAtLoad` and `KeepAlive`, running `start.sh`, with the engine
-paths in its environment (see the configuration table in the top-level README).
-`GET /health` must report `loaded: true` before the host is considered healthy:
-the 200 alone only proves the front is up.
+A unit with `RunAtLoad` and `KeepAlive`, running `deploy/start.sh`, whose
+environment carries the settings below (see the configuration table in the
+top-level README).
+
+**A freshly copied binary must be re-signed ad-hoc** — `codesign -f -s - <bin>` —
+or launchd kills it with `OS_REASON_CODESIGNING` even though the same file runs
+from an interactive shell. The host firewall must also permit the binary to
+accept incoming connections; the engine binds loopback only and needs no entry.
+
+`GET /health` is always 200 and carries `loaded`; **`GET /health/ready` is the
+readiness signal** — 503 `{"status":"loading"}` until the weights are resident,
+200 after. A probe that reads only the status code of `/health` is reading the
+wrong thing.
 
 ## Upgrades
 
-Stop the unit, replace the binary and `engine/`, start it again. The weights do
-not move. A downgrade is the previous tarball, by the same procedure.
+Stop the unit, extract the new tarball over the app directory, re-sign the
+binary, start it again. The weights and `.venv` do not move. A downgrade is the
+previous tarball, by the same procedure.
