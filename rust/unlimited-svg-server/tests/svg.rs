@@ -99,6 +99,24 @@ async fn health_reports_the_contract_before_and_after_the_engine_is_loaded() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body, json!({ "status": "ok", "loaded": false }));
 
+    // Readiness is the half a probe must read: the front answers `/health` with
+    // 200 before the weights are resident, so only 503 -> 200 distinguishes a
+    // loading engine from a loaded one.
+    let (status, body) = body_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/health/ready")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body, json!({ "status": "loading", "loaded": false }));
+
     engine.refresh().await;
 
     let (status, body) = body_json(
@@ -195,6 +213,53 @@ async fn a_multipart_upload_is_unwrapped_to_the_same_raw_body() {
         PNG.len(),
         "the part is forwarded unencoded"
     );
+}
+
+#[tokio::test]
+async fn a_multipart_upload_prefers_the_part_named_file() {
+    let (app, engine) = app_against(stub_engine().await).await;
+    engine.refresh().await;
+
+    // A form can carry several parts; an action engine's upload slot is the
+    // part named `file`, so an earlier, unrelated part must not be rendered.
+    let boundary = "----unlimited-svg-preference";
+    let mut body = Vec::new();
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\n\
+             not an image\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"in.png\"\r\n\
+             Content-Type: image/png\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(PNG);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+    let (status, answer) = body_json(
+        app.oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/svg")
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(answer["bytes"], PNG.len(), "the file part is the image");
 }
 
 #[tokio::test]

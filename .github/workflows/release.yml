@@ -37,13 +37,38 @@ jobs:
       - name: Assemble the bundle
         run: |
           set -euo pipefail
+          # A manual run's ref can be `lane/host-deploy`; a `/` in the tag would
+          # make a nested directory instead of a stage name.
           version="${GITHUB_REF_NAME:-dev}"
+          version="${version//\//-}"
           stage="unlimited-svg-server-${version}-aarch64-apple-darwin"
-          mkdir -p "$stage/engine"
+          mkdir -p "$stage/engine" "$stage/deploy"
           cp rust/target/release/unlimited-svg-server "$stage/"
-          cp -R engine/unlimited_svg_engine engine/pyproject.toml "$stage/engine/"
-          cp deploy/README.md "$stage/deploy-README.md"
+          # The engine package must be installable from the tarball alone:
+          # pyproject.toml declares readme = "README.md" (hatchling fails
+          # without it) and uv.lock is what makes the host's environment
+          # reproducible. `python engine` needs engine/__main__.py.
+          cp -R engine/unlimited_svg_engine "$stage/engine/"
+          cp engine/__main__.py engine/README.md engine/pyproject.toml \
+             engine/uv.lock "$stage/engine/"
+          # deploy/ keeps the tarball's layout identical to the host layout, so
+          # `tar -xzf … --strip-components=1 -C <app>` is the whole upgrade.
+          install -m 0755 deploy/start.sh "$stage/deploy/start.sh"
+          install -m 0644 deploy/README.md "$stage/deploy/README.md"
           tar czf "$stage.tar.gz" "$stage"
+          # Assert completeness: every one of these was missing from a release
+          # that could not run, and a silent regression here is only found on
+          # the host at cutover time.
+          for member in "$stage/unlimited-svg-server" \
+                        "$stage/engine/__main__.py" \
+                        "$stage/engine/README.md" \
+                        "$stage/engine/pyproject.toml" \
+                        "$stage/engine/uv.lock" \
+                        "$stage/engine/unlimited_svg_engine/server.py" \
+                        "$stage/deploy/start.sh" \
+                        "$stage/deploy/README.md"; do
+            tar tzf "$stage.tar.gz" "$member" >/dev/null
+          done
           shasum -a 256 "$stage.tar.gz" > "$stage.tar.gz.sha256"
 
       - name: Publish
