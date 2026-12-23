@@ -421,7 +421,7 @@ def test_reload_gpu_busy_answers_503_and_stays_unloaded(make_server, monkeypatch
             urllib.request.urlopen(req, timeout=5)
         err = excinfo.value
         assert err.code == 503
-        assert err.headers.get("Retry-After") == "1"
+        assert err.headers.get("Retry-After") == "30"
         body = json.load(err)
         assert "gpu busy" in body["error"]
     finally:
@@ -946,3 +946,148 @@ def test_svg_engine_reads_request_timeout_environment(monkeypatch):
     engine = SvgEngine(gpu_lock_file="/tmp/test-gpu.lock", gpu_lock_wait_secs=600)
     assert engine.request_timeout_secs == 600.0
     assert engine.gpu_lock_wait_budget(30_000) == 0
+
+
+def test_gpu_busy_retry_after_is_a_bounded_fixed_hint():
+    assert GpuBusyError("/tmp/test-gpu.lock", 0).retry_after_secs == 30
+    assert GpuBusyError("/tmp/test-gpu.lock", 275).retry_after_secs == 30
+
+
+def test_gpu_lock_wait_budget_honours_a_per_request_timeout():
+    engine = SvgEngine(
+        gpu_lock_file="/tmp/test-gpu.lock",
+        gpu_lock_wait_secs=600,
+        request_timeout_secs=900,
+    )
+    # 15 s overhead + 30000 / 50 tok/s = 615 s, leaving 700 - 615 - 10 = 75 s.
+    assert engine.gpu_lock_wait_budget(30_000, 700) == 75
+    assert engine.request_fits_budget(30_000, 625) is True
+    assert engine.request_fits_budget(30_000, 600) is False
+
+
+def test_generate_uses_the_per_request_timeout_budget(monkeypatch):
+    seen = []
+
+    def fake_acquire(path, wait_secs):
+        seen.append((path, wait_secs))
+        return None
+
+    monkeypatch.setattr(server_module, "_acquire_gpu_lock", fake_acquire)
+    engine = SvgEngine(
+        gpu_lock_file="/tmp/test-gpu.lock",
+        gpu_lock_wait_secs=600,
+        request_timeout_secs=900,
+    )
+    engine.attach(FakeModel())
+    svg, cached = engine.generate_cached(PNG_1X1, 30_000, 0.0, request_timeout_secs=700)
+    assert svg.startswith("<svg")
+    assert cached is False
+    assert seen == [("/tmp/test-gpu.lock", 75)]
+
+
+def test_http_request_timeout_s_caps_the_gpu_lock_wait(make_server, monkeypatch):
+    seen = []
+
+    def fake_acquire(path, wait_secs):
+        seen.append((path, wait_secs))
+        return None
+
+    monkeypatch.setattr(server_module, "_acquire_gpu_lock", fake_acquire)
+    engine = SvgEngine(
+        gpu_lock_file="/tmp/test-gpu.lock",
+        gpu_lock_wait_secs=600,
+        request_timeout_secs=900,
+    )
+    engine.attach(FakeModel())
+    base = make_server(engine)
+    status, body = post(base, "/api/svg?max_tokens=64&temperature=0&request_timeout_s=100", PNG_1X1)
+    assert status == 200
+    assert body["cached"] is False
+    # 15 s overhead + 64 / 50 tok/s = 16.28 s, leaving 100 - 16.28 - 10 = 73 s.
+    assert seen == [("/tmp/test-gpu.lock", 73)]
+
+
+def test_max_tokens_above_the_limit_is_400(server):
+    engine, base = server
+    engine.attach(FakeModel())
+    for value in ("30001", "0", "-1"):
+        status, body = post(base, f"/api/svg?max_tokens={value}&temperature=0", PNG_1X1)
+        assert status == 400
+        assert "max_tokens" in body["error"]
+    assert engine._model.calls == []  # noqa: SLF001 — no render started
+
+
+def test_render_budget_that_exceeds_the_request_timeout_is_refused(make_server, monkeypatch):
+    engine = SvgEngine(gpu_lock_file="/tmp/test-gpu.lock", gpu_lock_wait_secs=600)
+    engine.attach(FakeModel())
+    base = make_server(engine)
+
+    acquisitions = []
+    monkeypatch.setattr(
+        server_module,
+        "_acquire_gpu_lock",
+        lambda path, wait_secs: acquisitions.append((path, wait_secs)) or None,
+    )
+    status, body = post(
+        base, "/api/svg?max_tokens=30000&temperature=0&request_timeout_s=600", PNG_1X1
+    )
+    assert status == 400
+    assert body["error"] == "render_budget_exceeded"
+    assert engine._model.calls == []  # noqa: SLF001
+    assert acquisitions == [], "no GPU lock or render is started"
+
+    with pytest.raises(server_module.RenderBudgetExceededError):
+        engine.generate_cached(PNG_1X1, 30_000, 0.0, request_timeout_secs=600)
+
+
+def test_invalid_request_timeout_s_is_400(server):
+    engine, base = server
+    engine.attach(FakeModel())
+    status, body = post(base, "/api/svg?max_tokens=64&request_timeout_s=abc", PNG_1X1)
+    assert status == 400
+    assert engine._model.calls == []  # noqa: SLF001
+
+
+def test_startup_load_lock_wait_is_capped(tmp_path, monkeypatch):
+    seen = []
+
+    def fake_acquire(path, wait_secs):
+        seen.append((path, wait_secs))
+        return None
+
+    monkeypatch.setattr(server_module, "_acquire_gpu_lock", fake_acquire)
+    monkeypatch.setattr(server_module, "load_model", lambda precision: FakeModel())
+    engine = SvgEngine(
+        gpu_lock_file=str(tmp_path / "gpu.lock"),
+        gpu_lock_wait_secs=600,
+        ready_timeout_secs=900,
+    )
+    assert engine.startup_gpu_lock_wait_budget() == 120
+    engine.load()
+    assert seen == [(str(tmp_path / "gpu.lock"), 120)]
+    assert engine.loaded is True
+
+    # A shorter ready timeout leaves room for the load itself after the wait.
+    assert (
+        SvgEngine(
+            gpu_lock_file=str(tmp_path / "gpu.lock"),
+            gpu_lock_wait_secs=600,
+            ready_timeout_secs=150,
+        ).startup_gpu_lock_wait_budget()
+        == 90
+    )
+    assert (
+        SvgEngine(
+            gpu_lock_file=str(tmp_path / "gpu.lock"),
+            gpu_lock_wait_secs=600,
+            ready_timeout_secs=60,
+        ).startup_gpu_lock_wait_budget()
+        == 0
+    )
+
+
+def test_ready_timeout_environment_is_read(monkeypatch):
+    monkeypatch.setenv("UNLIMITED_SVG_READY_TIMEOUT_S", "300")
+    engine = SvgEngine(gpu_lock_file="/tmp/test-gpu.lock", gpu_lock_wait_secs=600)
+    assert engine.ready_timeout_secs == 300.0
+    assert engine.startup_gpu_lock_wait_budget() == 120

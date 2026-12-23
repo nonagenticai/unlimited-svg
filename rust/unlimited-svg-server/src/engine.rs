@@ -82,8 +82,13 @@ pub enum EngineError {
     Unreachable(String),
     /// The engine did not answer within the request ceiling.
     Timeout(String),
-    /// The engine answered with a non-2xx status; the body is the engine's own.
-    Upstream(u16, String),
+    /// The engine answered with a non-2xx status; the body is the engine's own
+    /// and any `Retry-After` header is preserved for the public caller.
+    Upstream {
+        status: u16,
+        body: String,
+        retry_after: Option<String>,
+    },
 }
 
 impl std::fmt::Display for EngineError {
@@ -92,7 +97,7 @@ impl std::fmt::Display for EngineError {
             Self::NotLoaded => write!(f, "engine_not_loaded"),
             Self::Unreachable(why) => write!(f, "engine_unreachable: {why}"),
             Self::Timeout(why) => write!(f, "engine_timeout: {why}"),
-            Self::Upstream(code, why) => write!(f, "engine_status_{code}: {why}"),
+            Self::Upstream { status, body, .. } => write!(f, "engine_status_{status}: {body}"),
         }
     }
 }
@@ -296,15 +301,11 @@ impl Engine {
 
     async fn spawn_child(&self) -> Result<Child, EngineError> {
         let mut command = Command::new(&self.cfg.engine_bin);
-        command
-            .arg(&self.cfg.engine_script)
-            // The engine reads its own port; the front passes it explicitly so
-            // the two can never disagree about the loopback socket.
-            .env(
-                "UNLIMITED_SVG_ENGINE_PORT",
-                loopback_port(&self.cfg.engine_url),
-            )
-            .kill_on_drop(true);
+        command.arg(&self.cfg.engine_script);
+        for (key, value) in engine_child_env(&self.cfg) {
+            command.env(key, value);
+        }
+        command.kill_on_drop(true);
         command
             .spawn()
             .map_err(|err| EngineError::Unreachable(format!("spawn: {err}")))
@@ -402,38 +403,71 @@ impl Engine {
     }
 
     /// `POST /api/svg` — raw image bytes in, the engine's JSON out.
+    ///
+    /// `request_timeout` is the end-to-end budget left after queue wait; the
+    /// front both sends it to the engine (so the engine caps its shared-GPU-lock
+    /// wait against it) and bounds its own HTTP wait by it, so a request cannot
+    /// outlive its caller and leave an orphan render.
     pub async fn generate(
         &self,
         image: Vec<u8>,
         max_tokens: u32,
         temperature: f64,
+        request_timeout: Duration,
     ) -> Result<(u16, serde_json::Value), EngineError> {
         if !self.is_available() {
             return Err(EngineError::NotLoaded);
         }
+        let budget_secs = request_timeout.as_secs_f64();
         let url = format!(
-            "{}/api/svg?max_tokens={max_tokens}&temperature={temperature}",
+            "{}/api/svg?max_tokens={max_tokens}&temperature={temperature}&request_timeout_s={budget_secs:.6}",
             self.cfg.engine_url.trim_end_matches('/')
         );
         let answer = self
             .client
             .post(url)
             .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
-            .timeout(self.cfg.request_timeout)
+            .timeout(request_timeout)
             .body(image)
             .send()
             .await
             .map_err(request_error)?;
         let status = answer.status().as_u16();
+        let retry_after = answer
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
         let text = answer.text().await.map_err(request_error)?;
         let body = serde_json::from_str(&text)
             .unwrap_or_else(|_| serde_json::json!({ "error": text.trim() }));
         if (200..300).contains(&status) {
             Ok((status, body))
         } else {
-            Err(EngineError::Upstream(status, text))
+            Err(EngineError::Upstream {
+                status,
+                body: text,
+                retry_after,
+            })
         }
     }
+}
+
+/// The environment the front passes explicitly to the engine child, so the two
+/// processes cannot disagree about the loopback socket or the request/ready
+/// budgets when the front is configured through the environment.
+fn engine_child_env(cfg: &Config) -> Vec<(&'static str, String)> {
+    vec![
+        ("UNLIMITED_SVG_ENGINE_PORT", loopback_port(&cfg.engine_url)),
+        (
+            "UNLIMITED_SVG_REQUEST_TIMEOUT_S",
+            cfg.request_timeout.as_secs().to_string(),
+        ),
+        (
+            "UNLIMITED_SVG_READY_TIMEOUT_S",
+            cfg.ready_timeout.as_secs().to_string(),
+        ),
+    ]
 }
 
 /// A request timeout is a 504 (`Timeout`), not a 502 (`Unreachable`): the
@@ -485,6 +519,25 @@ mod tests {
         assert!(!deadline.expired(deadline_at - Duration::from_secs(1)));
         assert!(deadline.expired(deadline_at));
         assert!(!deadline.expired(deadline_at + Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn engine_child_env_carries_port_and_budgets() {
+        let cfg = Config {
+            port: 0,
+            engine_url: "http://127.0.0.1:19213".into(),
+            engine_bin: "/bin/true".into(),
+            engine_script: "engine".into(),
+            engine_spawn: true,
+            ready_timeout: Duration::from_secs(300),
+            request_timeout: Duration::from_secs(600),
+            queue_timeout: Duration::from_secs(120),
+            max_upload: 1024,
+        };
+        let env = engine_child_env(&cfg);
+        assert!(env.contains(&("UNLIMITED_SVG_ENGINE_PORT", "19213".to_owned())));
+        assert!(env.contains(&("UNLIMITED_SVG_REQUEST_TIMEOUT_S", "600".to_owned())));
+        assert!(env.contains(&("UNLIMITED_SVG_READY_TIMEOUT_S", "300".to_owned())));
     }
 
     #[test]

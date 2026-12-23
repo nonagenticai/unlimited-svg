@@ -6,6 +6,7 @@ and the queue; this server binds loopback only and does exactly two things:
     GET  /health   -> {"status": "ok", "loaded": bool, "state": str,
                        "idle_unloads": int, "reloads": int} (+ loading_error on error)
     POST /api/svg  -> body = raw image bytes; ?max_tokens=&temperature=
+                      (&request_timeout_s= optional per-request budget)
 
 The model is loaded EAGERLY at startup on a background thread. The previous
 server built it on the first request, which made `loaded` false for hours after
@@ -30,6 +31,7 @@ import gc
 import hashlib
 import io
 import json
+import math
 import os
 import threading
 import time
@@ -41,6 +43,9 @@ from urllib.parse import parse_qs, urlsplit
 
 MAX_UPLOAD = 32 * 1024 * 1024
 DEFAULT_MAX_TOKENS = 30_000
+# The model's useful context is ~31.7k tokens; accepting more cannot produce a
+# valid SVG and would let a lock-free render outrun the front's request timeout.
+MAX_MAX_TOKENS = 30_000
 DEFAULT_PORT = 19_213
 # Bounded in-process caches. Generation is deterministic for temperature=0, so
 # the same bytes + parameters must produce the same SVG; anything else is a
@@ -51,6 +56,7 @@ DEFAULT_CACHE_MAX_BYTES = 32 * 1024 * 1024
 DEFAULT_EMBED_CACHE_ENTRIES = 8
 DEFAULT_GPU_LOCK_WAIT_SECS = 300
 DEFAULT_REQUEST_TIMEOUT_SECS = 900
+DEFAULT_READY_TIMEOUT_SECS = 900
 # A waiting render must leave the front's request timeout room for the reload
 # and the render that follow the lock. The decode floor is deliberately below
 # the measured worst case (~62 tok/s at 30k context) so a slow run still fits
@@ -58,6 +64,15 @@ DEFAULT_REQUEST_TIMEOUT_SECS = 900
 MIN_DECODE_TOKENS_PER_SECOND = 50.0
 RENDER_OVERHEAD_SECS = 15.0
 REQUEST_SAFETY_MARGIN_SECS = 10.0
+# A busy shared GPU lock is a transient hold, not a prediction that the holder
+# will release exactly when our wait budget ends. Tell callers to retry after a
+# short bounded interval instead of echoing the (potentially 275 s) wait.
+GPU_BUSY_RETRY_AFTER_SECS = 30
+# Startup/initial-load lock wait is capped below the front's ready timeout so
+# the supervisor does not kill and restart a loader still queued on the lock.
+# Leave room for the weight load itself after acquiring the lock.
+STARTUP_LOCK_WAIT_MAX_SECS = 120
+STARTUP_LOAD_RESERVE_SECS = 60
 
 
 class GpuBusyError(RuntimeError):
@@ -65,7 +80,15 @@ class GpuBusyError(RuntimeError):
 
     def __init__(self, path: str, waited_secs: int) -> None:
         super().__init__(f"gpu busy: another MLX service holds {path} (waited {waited_secs} s)")
-        self.retry_after_secs = max(1, waited_secs)
+        self.retry_after_secs = GPU_BUSY_RETRY_AFTER_SECS
+
+
+class InvalidRequestError(ValueError):
+    """The request parameters are outside the engine's contract."""
+
+
+class RenderBudgetExceededError(RuntimeError):
+    """The reserved render estimate does not fit the request timeout budget."""
 
 
 def _utc_timestamp() -> str:
@@ -216,6 +239,7 @@ class SvgEngine:
         gpu_lock_wait_secs: int | None = None,
         idle_unload_secs: float | None = None,
         request_timeout_secs: float | None = None,
+        ready_timeout_secs: float | None = None,
     ) -> None:
         self._precision = precision or os.environ.get("UNLIMITED_SVG_PRECISION", "q8")
         self._model: Any | None = None
@@ -265,6 +289,11 @@ class SvgEngine:
             if request_timeout_secs is None
             else max(0.0, float(request_timeout_secs))
         )
+        self._ready_timeout_secs = (
+            float(_env_int("UNLIMITED_SVG_READY_TIMEOUT_S", DEFAULT_READY_TIMEOUT_SECS))
+            if ready_timeout_secs is None
+            else max(0.0, float(ready_timeout_secs))
+        )
 
     @property
     def loaded(self) -> bool:
@@ -307,21 +336,61 @@ class SvgEngine:
     def request_timeout_secs(self) -> float:
         return self._request_timeout_secs
 
-    def gpu_lock_wait_budget(self, max_tokens: int) -> int:
+    @property
+    def ready_timeout_secs(self) -> float:
+        return self._ready_timeout_secs
+
+    def _effective_request_timeout(self, request_timeout_secs: float | None) -> float:
+        if request_timeout_secs is None:
+            return self._request_timeout_secs
+        timeout = float(request_timeout_secs)
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise InvalidRequestError("request_timeout_s must be a positive number")
+        return timeout
+
+    @staticmethod
+    def render_estimate_secs(max_tokens: int) -> float:
+        tokens = max(0, int(max_tokens))
+        return RENDER_OVERHEAD_SECS + tokens / MIN_DECODE_TOKENS_PER_SECOND
+
+    def request_fits_budget(
+        self, max_tokens: int, request_timeout_secs: float | None = None
+    ) -> bool:
+        """Whether the reserved render estimate fits the request timeout."""
+        budget = self._effective_request_timeout(request_timeout_secs)
+        remaining = budget - self.render_estimate_secs(max_tokens) - REQUEST_SAFETY_MARGIN_SECS
+        # Tiny tolerance for a float budget round-tripped through the front.
+        return remaining >= -1e-6
+
+    def gpu_lock_wait_budget(
+        self, max_tokens: int, request_timeout_secs: float | None = None
+    ) -> int:
         """The longest shared-GPU-lock wait this request can afford.
 
-        Capped by `GPU_LOCK_WAIT_SECS` and by what remains of the front's
-        `UNLIMITED_SVG_REQUEST_TIMEOUT_S` after reserving a conservative
+        Capped by `GPU_LOCK_WAIT_SECS` and by what remains of the effective
+        request timeout (`request_timeout_s` from the front, else
+        `UNLIMITED_SVG_REQUEST_TIMEOUT_S`) after reserving a conservative
         reload+render estimate. Without this a 600 s wait behind another MLX
-        service plus a long render would outlive the front's 900 s request
-        timeout, which would drop the caller while the engine kept rendering
-        off the request.
+        service plus a long render would outlive the request timeout, which
+        would drop the caller while the engine kept rendering off the request.
         """
-        render_budget = (
-            RENDER_OVERHEAD_SECS + max(0, int(max_tokens)) / MIN_DECODE_TOKENS_PER_SECOND
-        )
-        remaining = self._request_timeout_secs - render_budget - REQUEST_SAFETY_MARGIN_SECS
+        budget = self._effective_request_timeout(request_timeout_secs)
+        remaining = budget - self.render_estimate_secs(max_tokens) - REQUEST_SAFETY_MARGIN_SECS
         return max(0, min(self._gpu_lock_wait_secs, int(remaining)))
+
+    def startup_gpu_lock_wait_budget(self) -> int:
+        """Cap the initial/startup load's wait for the shared GPU lock.
+
+        The front's supervisor restarts an initial loader that misses the ready
+        deadline. Waiting the full `GPU_LOCK_WAIT_SECS` leaves no time for the
+        weight load itself, so startup waits at most 120 s and never longer
+        than the ready timeout minus a reserve for the load.
+        """
+        ready_for_wait = max(0.0, self._ready_timeout_secs - STARTUP_LOAD_RESERVE_SECS)
+        return max(
+            0,
+            min(self._gpu_lock_wait_secs, STARTUP_LOCK_WAIT_MAX_SECS, int(ready_for_wait)),
+        )
 
     def attach(self, model: Any) -> None:
         """Give the engine a ready model (a test double, or a preloaded one)."""
@@ -350,7 +419,9 @@ class SvgEngine:
         error: Exception | None = None
         try:
             if not gpu_lock_held:
-                gpu_lock = _acquire_gpu_lock(self._gpu_lock_file, self._gpu_lock_wait_secs)
+                gpu_lock = _acquire_gpu_lock(
+                    self._gpu_lock_file, self.startup_gpu_lock_wait_budget()
+                )
             model = load_model(self._precision)
             self._model = install_embedding_cache(model, self._embed_cache_entries)
             self._loaded_once = True
@@ -465,10 +536,22 @@ class SvgEngine:
             self._cache_bytes -= len(evicted.encode("utf-8"))
 
     def generate_cached(
-        self, image_bytes: bytes, max_tokens: int, temperature: float
+        self,
+        image_bytes: bytes,
+        max_tokens: int,
+        temperature: float,
+        request_timeout_secs: float | None = None,
     ) -> tuple[str, bool]:
         from PIL import Image
 
+        if not 1 <= int(max_tokens) <= MAX_MAX_TOKENS:
+            raise InvalidRequestError(f"max_tokens must be between 1 and {MAX_MAX_TOKENS}")
+        request_timeout = self._effective_request_timeout(request_timeout_secs)
+        if not self.request_fits_budget(max_tokens, request_timeout):
+            raise RenderBudgetExceededError(
+                f"estimated render {self.render_estimate_secs(max_tokens):.1f}s "
+                f"does not fit in the {request_timeout:.1f}s request timeout"
+            )
         key = (
             hashlib.sha256(image_bytes).hexdigest(),
             int(max_tokens),
@@ -491,7 +574,7 @@ class SvgEngine:
                 self._reloading = True
                 self._loading_error = None
             gpu_lock: int | None = None
-            lock_wait_secs = self.gpu_lock_wait_budget(max_tokens)
+            lock_wait_secs = self.gpu_lock_wait_budget(max_tokens, request_timeout)
             try:
                 gpu_lock = _acquire_gpu_lock(self._gpu_lock_file, lock_wait_secs)
                 if need_reload:
@@ -506,8 +589,14 @@ class SvgEngine:
             _clear_mlx_cache()
             return svg, False
 
-    def generate(self, image_bytes: bytes, max_tokens: int, temperature: float) -> str:
-        svg, _ = self.generate_cached(image_bytes, max_tokens, temperature)
+    def generate(
+        self,
+        image_bytes: bytes,
+        max_tokens: int,
+        temperature: float,
+        request_timeout_secs: float | None = None,
+    ) -> str:
+        svg, _ = self.generate_cached(image_bytes, max_tokens, temperature, request_timeout_secs)
         return svg
 
 
@@ -592,14 +681,19 @@ def make_handler(engine: SvgEngine) -> type[BaseHTTPRequestHandler]:
                 return
             query = parse_qs(url.query)
             try:
-                max_tokens = int(query.get("max_tokens", [str(DEFAULT_MAX_TOKENS)])[-1])
-                temperature = float(query.get("temperature", ["0"])[-1])
+                try:
+                    max_tokens = int(query.get("max_tokens", [str(DEFAULT_MAX_TOKENS)])[-1])
+                    temperature = float(query.get("temperature", ["0"])[-1])
+                    raw_timeout = query.get("request_timeout_s", [None])[-1]
+                    request_timeout = None if raw_timeout is None else float(raw_timeout)
+                except ValueError as exc:
+                    return self._json(400, {"error": f"invalid query parameter: {exc}"})
                 started = time.perf_counter()
                 # Not cancellable on disconnect: model.generate is a blocking
                 # Python/MLX call with no cancellation callback, and killing a
                 # thread is unsafe. Let it finish so the result stays cached;
                 # _json swallows the broken pipe if the peer already left.
-                svg, cached = engine.generate_cached(data, max_tokens, temperature)
+                svg, cached = engine.generate_cached(data, max_tokens, temperature, request_timeout)
                 elapsed = time.perf_counter() - started
                 return self._json(
                     200,
@@ -610,6 +704,10 @@ def make_handler(engine: SvgEngine) -> type[BaseHTTPRequestHandler]:
                         "cached": cached,
                     },
                 )
+            except InvalidRequestError as exc:
+                return self._json(400, {"error": str(exc)})
+            except RenderBudgetExceededError as exc:
+                return self._json(400, {"error": "render_budget_exceeded", "detail": str(exc)})
             except GpuBusyError as exc:
                 return self._json(
                     503,
