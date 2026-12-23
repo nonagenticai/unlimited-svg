@@ -907,3 +907,42 @@ def test_client_disconnect_while_reading_body_is_clean_and_next_request_works(mo
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+def test_gpu_lock_wait_budget_reserves_render_time():
+    engine = SvgEngine(
+        gpu_lock_file="/tmp/test-gpu.lock",
+        gpu_lock_wait_secs=600,
+        request_timeout_secs=900,
+    )
+    assert engine.gpu_lock_wait_budget(5_000) == 600
+    # 15 s overhead + 30000 / 50 tok/s = 615 s, leaving 900 - 615 - 10 = 275 s.
+    assert engine.gpu_lock_wait_budget(30_000) == 275
+    assert engine.gpu_lock_wait_budget(60_000) == 0
+
+
+def test_generate_uses_the_budgeted_gpu_lock_wait(monkeypatch):
+    seen = []
+
+    def fake_acquire(path, wait_secs):
+        seen.append((path, wait_secs))
+        return None
+
+    monkeypatch.setattr(server_module, "_acquire_gpu_lock", fake_acquire)
+    engine = SvgEngine(
+        gpu_lock_file="/tmp/test-gpu.lock",
+        gpu_lock_wait_secs=600,
+        request_timeout_secs=900,
+    )
+    engine.attach(FakeModel())
+    svg, cached = engine.generate_cached(PNG_1X1, 30_000, 0.0)
+    assert svg.startswith("<svg")
+    assert cached is False
+    assert seen == [("/tmp/test-gpu.lock", 275)]
+
+
+def test_svg_engine_reads_request_timeout_environment(monkeypatch):
+    monkeypatch.setenv("UNLIMITED_SVG_REQUEST_TIMEOUT_S", "600")
+    engine = SvgEngine(gpu_lock_file="/tmp/test-gpu.lock", gpu_lock_wait_secs=600)
+    assert engine.request_timeout_secs == 600.0
+    assert engine.gpu_lock_wait_budget(30_000) == 0

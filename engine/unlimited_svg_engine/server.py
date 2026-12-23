@@ -50,6 +50,14 @@ DEFAULT_CACHE_ENTRIES = 64
 DEFAULT_CACHE_MAX_BYTES = 32 * 1024 * 1024
 DEFAULT_EMBED_CACHE_ENTRIES = 8
 DEFAULT_GPU_LOCK_WAIT_SECS = 300
+DEFAULT_REQUEST_TIMEOUT_SECS = 900
+# A waiting render must leave the front's request timeout room for the reload
+# and the render that follow the lock. The decode floor is deliberately below
+# the measured worst case (~62 tok/s at 30k context) so a slow run still fits
+# inside the request budget instead of being orphaned after the front gives up.
+MIN_DECODE_TOKENS_PER_SECOND = 50.0
+RENDER_OVERHEAD_SECS = 15.0
+REQUEST_SAFETY_MARGIN_SECS = 10.0
 
 
 class GpuBusyError(RuntimeError):
@@ -207,6 +215,7 @@ class SvgEngine:
         gpu_lock_file: str | None = None,
         gpu_lock_wait_secs: int | None = None,
         idle_unload_secs: float | None = None,
+        request_timeout_secs: float | None = None,
     ) -> None:
         self._precision = precision or os.environ.get("UNLIMITED_SVG_PRECISION", "q8")
         self._model: Any | None = None
@@ -251,6 +260,11 @@ class SvgEngine:
             if gpu_lock_wait_secs is None
             else max(0, gpu_lock_wait_secs)
         )
+        self._request_timeout_secs = (
+            float(_env_int("UNLIMITED_SVG_REQUEST_TIMEOUT_S", DEFAULT_REQUEST_TIMEOUT_SECS))
+            if request_timeout_secs is None
+            else max(0.0, float(request_timeout_secs))
+        )
 
     @property
     def loaded(self) -> bool:
@@ -288,6 +302,26 @@ class SvgEngine:
     @property
     def reloads(self) -> int:
         return self._reloads
+
+    @property
+    def request_timeout_secs(self) -> float:
+        return self._request_timeout_secs
+
+    def gpu_lock_wait_budget(self, max_tokens: int) -> int:
+        """The longest shared-GPU-lock wait this request can afford.
+
+        Capped by `GPU_LOCK_WAIT_SECS` and by what remains of the front's
+        `UNLIMITED_SVG_REQUEST_TIMEOUT_S` after reserving a conservative
+        reload+render estimate. Without this a 600 s wait behind another MLX
+        service plus a long render would outlive the front's 900 s request
+        timeout, which would drop the caller while the engine kept rendering
+        off the request.
+        """
+        render_budget = (
+            RENDER_OVERHEAD_SECS + max(0, int(max_tokens)) / MIN_DECODE_TOKENS_PER_SECOND
+        )
+        remaining = self._request_timeout_secs - render_budget - REQUEST_SAFETY_MARGIN_SECS
+        return max(0, min(self._gpu_lock_wait_secs, int(remaining)))
 
     def attach(self, model: Any) -> None:
         """Give the engine a ready model (a test double, or a preloaded one)."""
@@ -457,8 +491,9 @@ class SvgEngine:
                 self._reloading = True
                 self._loading_error = None
             gpu_lock: int | None = None
+            lock_wait_secs = self.gpu_lock_wait_budget(max_tokens)
             try:
-                gpu_lock = _acquire_gpu_lock(self._gpu_lock_file, self._gpu_lock_wait_secs)
+                gpu_lock = _acquire_gpu_lock(self._gpu_lock_file, lock_wait_secs)
                 if need_reload:
                     self._load_locked(gpu_lock_held=True)
                 svg = self._model.generate(image, temperature=temperature, max_tokens=max_tokens)
