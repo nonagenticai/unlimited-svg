@@ -58,12 +58,12 @@ from an interactive shell. The host firewall must also permit the binary to
 accept incoming connections; the engine binds loopback only and needs no entry.
 
 `GET /health` is always 200 and carries `loaded` truthfully; **`GET
-/health/ready` is the readiness signal** — 503 while the first load runs (or
-when the engine is unreachable), 200 once the weights are resident **or** the
-engine is idle/reloading on demand (`{"status":"ready","loaded":false,
-"state":"idle"}`, with the engine's own `/health` carrying
-`state: loaded|idle|loading|error`). A probe that reads only the status code of
-`/health` is reading the wrong thing.
+/health/ready` is the readiness signal** — 503 while the first load runs, when
+the initial load failed (`error`), or when the engine is unreachable; 200 once
+the weights are resident **or** the engine is idle/reloading on demand
+(`{"status":"ready","loaded":false,"state":"idle"}`, with the engine's own
+`/health` carrying `state: loaded|idle|loading|error`). A probe that reads only
+the status code of `/health` is reading the wrong thing.
 
 To reclaim memory between requests, set `UNLIMITED_SVG_IDLE_UNLOAD_SECS` (default
 `0`, disabled) in the launchd unit's environment. A cache miss wakes the engine
