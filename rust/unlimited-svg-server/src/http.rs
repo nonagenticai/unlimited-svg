@@ -64,8 +64,9 @@ async fn live() -> Json<Value> {
 
 /// Ready means the engine can serve a render: loaded, or idle/reloading and
 /// reloading on demand. `loaded` remains truthful (false while idle). A 503
-/// here is only the initial weight load or an unreachable engine, and is what
-/// keeps a caller from paying the queue wait and getting `engine_not_loaded`.
+/// here is the initial weight load, a failed initial load (`error`, with the
+/// engine's `loading_error`), or an unreachable engine, and is what keeps a
+/// caller from paying the queue wait and getting `engine_not_loaded`.
 async fn ready(State(app): State<AppState>) -> Response {
     let state = app.engine.state();
     let (code, status) = match state {
@@ -73,17 +74,20 @@ async fn ready(State(app): State<AppState>) -> Response {
             (StatusCode::OK, "ready")
         }
         EngineState::InitialLoading => (StatusCode::SERVICE_UNAVAILABLE, "loading"),
+        EngineState::Error => (StatusCode::SERVICE_UNAVAILABLE, "error"),
         EngineState::Unreachable => (StatusCode::SERVICE_UNAVAILABLE, "unreachable"),
     };
-    (
-        code,
-        Json(json!({
-            "status": status,
-            "loaded": state == EngineState::Loaded,
-            "state": state.as_str(),
-        })),
-    )
-        .into_response()
+    let mut body = json!({
+        "status": status,
+        "loaded": state == EngineState::Loaded,
+        "state": state.as_str(),
+    });
+    if state == EngineState::Error
+        && let Some(error) = app.engine.loading_error()
+    {
+        body["loading_error"] = Value::String(error);
+    }
+    (code, Json(body)).into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -175,6 +179,11 @@ async fn svg(
         Err(EngineError::Unreachable(detail)) => (
             StatusCode::BAD_GATEWAY,
             Json(json!({ "error": "engine_unreachable", "detail": detail })),
+        )
+            .into_response(),
+        Err(EngineError::Timeout(detail)) => (
+            StatusCode::GATEWAY_TIMEOUT,
+            Json(json!({ "error": "engine_timeout", "detail": detail })),
         )
             .into_response(),
         // The engine's own failure (a partial generation, a bad image) passes
