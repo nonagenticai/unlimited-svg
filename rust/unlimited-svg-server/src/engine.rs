@@ -7,7 +7,7 @@
 //! nothing to open on its port.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::Duration;
 
 use tokio::process::{Child, Command};
@@ -20,9 +20,58 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 /// How often the supervisor asks the engine whether it is loaded.
 const SUPERVISE_INTERVAL: Duration = Duration::from_secs(1);
 
+/// What the front knows about the engine's model.
+///
+/// The engine's `/health` reports `loaded` plus (newer engines) `state`
+/// (`loaded|idle|loading|error`). The front folds that into a small state
+/// machine so readiness and request forwarding agree:
+///   * `InitialLoading` and `Unreachable` are the only states that answer
+///     `engine_not_loaded` when a render is requested.
+///   * `Loaded` has the weights resident.
+///   * `Idle` is warm-but-unloaded and `Reloading` is an on-demand reload in
+///     flight; both accept a POST because the engine reloads inside it.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EngineState {
+    InitialLoading = 0,
+    Loaded = 1,
+    Idle = 2,
+    Reloading = 3,
+    Unreachable = 4,
+}
+
+impl EngineState {
+    fn from_u8(value: u8) -> Self {
+        match value {
+            1 => Self::Loaded,
+            2 => Self::Idle,
+            3 => Self::Reloading,
+            4 => Self::Unreachable,
+            _ => Self::InitialLoading,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::InitialLoading => "loading",
+            Self::Loaded => "loaded",
+            Self::Idle => "idle",
+            Self::Reloading => "reloading",
+            Self::Unreachable => "unreachable",
+        }
+    }
+
+    /// A POST may be forwarded when the weights are resident, or when the
+    /// engine was loaded before and reloads on demand (`Idle` / `Reloading`).
+    pub fn can_forward(self) -> bool {
+        matches!(self, Self::Loaded | Self::Idle | Self::Reloading)
+    }
+}
+
 #[derive(Debug)]
 pub enum EngineError {
-    /// The engine is up but the model has not finished loading.
+    /// The engine is up but the model has not finished its first load, or it
+    /// is unreachable. Idle/reloading engines accept the POST instead.
     NotLoaded,
     /// The engine process answered nothing at all.
     Unreachable(String),
@@ -43,7 +92,10 @@ impl std::fmt::Display for EngineError {
 pub struct Engine {
     cfg: Arc<Config>,
     client: reqwest::Client,
-    loaded: AtomicBool,
+    state: AtomicU8,
+    /// Set once the engine has answered loaded/idle; lets a `loading` report
+    /// after that be recognised as an on-demand reload rather than startup.
+    ever_loaded: AtomicBool,
 }
 
 impl Engine {
@@ -56,14 +108,39 @@ impl Engine {
         Self {
             cfg,
             client,
-            loaded: AtomicBool::new(false),
+            state: AtomicU8::new(EngineState::InitialLoading as u8),
+            ever_loaded: AtomicBool::new(false),
         }
     }
 
-    /// `true` once the engine has answered `loaded: true` at least once and has
-    /// not since been reaped. The committed health contract keeps this field.
+    /// The current engine state, as last observed by a probe.
+    pub fn state(&self) -> EngineState {
+        EngineState::from_u8(self.state.load(Ordering::Relaxed))
+    }
+
+    /// `true` while the weights are resident. The committed `/health` contract
+    /// keeps this field truthful even while the engine is idle/unloaded.
     pub fn is_loaded(&self) -> bool {
-        self.loaded.load(Ordering::Relaxed)
+        self.state() == EngineState::Loaded
+    }
+
+    /// `true` when a render can be forwarded: loaded, or idle/reloading with
+    /// an engine that reloads on demand.
+    pub fn is_available(&self) -> bool {
+        self.state().can_forward()
+    }
+
+    /// The child is gone; readiness must drop and a future child starts from
+    /// initial loading again.
+    fn mark_unavailable(&self) {
+        let previous = EngineState::from_u8(
+            self.state
+                .swap(EngineState::Unreachable as u8, Ordering::Relaxed),
+        );
+        self.ever_loaded.store(false, Ordering::Relaxed);
+        if previous != EngineState::Unreachable {
+            tracing::info!(state = "unreachable", "engine readiness changed");
+        }
     }
 
     /// Start the supervisor, unless the front was told not to own the process.
@@ -93,17 +170,18 @@ impl Engine {
                         match child.try_wait() {
                             Ok(Some(status)) => {
                                 tracing::error!(%status, "engine exited");
-                                self.loaded.store(false, Ordering::Relaxed);
+                                self.mark_unavailable();
                                 break;
                             }
                             Ok(None) => {}
                             Err(err) => {
                                 tracing::error!(error = %err, "engine wait failed");
-                                self.loaded.store(false, Ordering::Relaxed);
+                                self.mark_unavailable();
                                 break;
                             }
                         }
-                        if !self.is_loaded() && Instant::now() >= healthy_at {
+                        if !self.ever_loaded.load(Ordering::Relaxed) && Instant::now() >= healthy_at
+                        {
                             tracing::error!(
                                 "engine did not report loaded within {:?}; keeping it running",
                                 self.cfg.ready_timeout
@@ -152,34 +230,71 @@ impl Engine {
         self.probe().await;
     }
 
+    /// Map an engine `/health` body onto the front's state machine. An older
+    /// engine without a `state` field still works: `loaded` is the only signal.
+    fn classify_health(&self, body: &serde_json::Value) -> EngineState {
+        let loaded = body
+            .get("loaded")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let reported = body.get("state").and_then(serde_json::Value::as_str);
+        let ever_loaded = self.ever_loaded.load(Ordering::Relaxed);
+        if loaded || reported == Some("loaded") {
+            return EngineState::Loaded;
+        }
+        match reported {
+            Some("idle") => EngineState::Idle,
+            // `loading` is startup on a cold process or a reload on a warm one.
+            Some("loading") | Some("reloading") => {
+                if ever_loaded {
+                    EngineState::Reloading
+                } else {
+                    EngineState::InitialLoading
+                }
+            }
+            // A failed idle reload reports `error`; the engine is still up and
+            // retries on the next cache miss, so keep forwarding.
+            Some("error") if ever_loaded => EngineState::Idle,
+            // Older engines have no `state`; `loaded: false` is startup.
+            _ => EngineState::InitialLoading,
+        }
+    }
+
     /// Ask the engine whether the model is loaded. Never fails the caller: a
-    /// down engine is a `false`, and readiness answers from it.
+    /// down engine is `Unreachable`, and readiness answers from it.
     async fn probe(&self) {
         let url = format!("{}/health", self.cfg.engine_url.trim_end_matches('/'));
-        let answer = tokio::time::timeout(PROBE_TIMEOUT, self.client.get(&url).send()).await;
-        let loaded = match answer {
-            Ok(Ok(resp)) if resp.status().is_success() => resp
-                .json::<serde_json::Value>()
-                .await
-                .ok()
-                .and_then(|body| body.get("loaded").and_then(serde_json::Value::as_bool))
-                .unwrap_or(false),
-            Ok(Ok(resp)) => {
+        let attempt = tokio::time::timeout(PROBE_TIMEOUT, async {
+            let resp = self.client.get(&url).send().await?;
+            if !resp.status().is_success() {
                 tracing::debug!(status = %resp.status(), "engine health not successful");
-                false
+                return Ok::<_, reqwest::Error>(None);
             }
+            Ok(resp.json::<serde_json::Value>().await.ok())
+        })
+        .await;
+        let next = match attempt {
+            Ok(Ok(Some(body))) => self.classify_health(&body),
+            Ok(Ok(None)) => EngineState::Unreachable,
             Ok(Err(err)) => {
                 tracing::debug!(error = %err, "engine health unreachable");
-                false
+                EngineState::Unreachable
             }
             Err(_) => {
-                tracing::debug!("engine health timed out");
-                false
+                // A cold load or a long render can hold the Python GIL past
+                // the probe budget; a timeout is not proof the engine is gone.
+                // Keep the previous state instead of demoting a loaded or idle
+                // engine and rejecting its next request.
+                let current = self.state();
+                tracing::debug!(state = current.as_str(), "engine health timed out");
+                current
             }
         };
-        let was = self.loaded.swap(loaded, Ordering::Relaxed);
-        if was != loaded {
-            tracing::info!(loaded, "engine readiness changed");
+        let previous = EngineState::from_u8(self.state.swap(next as u8, Ordering::Relaxed));
+        self.ever_loaded
+            .store(next.can_forward(), Ordering::Relaxed);
+        if previous != next {
+            tracing::info!(state = next.as_str(), "engine readiness changed");
         }
     }
 
@@ -190,7 +305,7 @@ impl Engine {
         max_tokens: u32,
         temperature: f64,
     ) -> Result<(u16, serde_json::Value), EngineError> {
-        if !self.is_loaded() {
+        if !self.is_available() {
             return Err(EngineError::NotLoaded);
         }
         let url = format!(

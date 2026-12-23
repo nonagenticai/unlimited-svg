@@ -57,10 +57,18 @@ or launchd kills it with `OS_REASON_CODESIGNING` even though the same file runs
 from an interactive shell. The host firewall must also permit the binary to
 accept incoming connections; the engine binds loopback only and needs no entry.
 
-`GET /health` is always 200 and carries `loaded`; **`GET /health/ready` is the
-readiness signal** — 503 `{"status":"loading"}` until the weights are resident,
-200 after. A probe that reads only the status code of `/health` is reading the
-wrong thing.
+`GET /health` is always 200 and carries `loaded` truthfully; **`GET
+/health/ready` is the readiness signal** — 503 while the first load runs (or
+when the engine is unreachable), 200 once the weights are resident **or** the
+engine is idle/reloading on demand (`{"status":"ready","loaded":false,
+"state":"idle"}`, with the engine's own `/health` carrying
+`state: loaded|idle|loading|error`). A probe that reads only the status code of
+`/health` is reading the wrong thing.
+
+To reclaim memory between requests, set `UNLIMITED_SVG_IDLE_UNLOAD_SECS` (default
+`0`, disabled) in the launchd unit's environment. A cache miss wakes the engine
+and reloads inside the same `UNLIMITED_SVG_REQUEST_TIMEOUT_S` (default 900 s)
+ceiling as the render.
 
 ## Upgrades
 

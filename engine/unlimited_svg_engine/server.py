@@ -3,19 +3,22 @@
 One process, one model, one request at a time. The front owns the public socket
 and the queue; this server binds loopback only and does exactly three things:
 
-    GET  /health   -> {"status": "ok", "loaded": bool}
+    GET  /health   -> {"status": "ok", "loaded": bool, "state": str}
     POST /api/svg  -> body = raw image bytes; ?max_tokens=&temperature=
 
 The model is loaded EAGERLY at startup on a background thread. The previous
 server built it on the first request, which made `loaded` false for hours after
 a restart and made readiness meaningless; here a 200 with `loaded: true` means
-the weights are resident.
+the weights are resident. When `UNLIMITED_SVG_IDLE_UNLOAD_SECS` is non-zero the
+weights are dropped after that many idle seconds and loaded again on demand
+under the shared GPU lock; cached renders still work while unloaded.
 """
 
 from __future__ import annotations
 
 import contextlib
 import fcntl
+import gc
 import hashlib
 import io
 import json
@@ -109,6 +112,18 @@ def _clear_mlx_cache() -> None:
         pass
 
 
+def _release_mlx_cache() -> None:
+    """Best-effort Metal synchronization before dropping the model: sync
+    queued work, then release MLX's cached buffers. A no-op without MLX."""
+    try:
+        import mlx.core as mx
+
+        mx.synchronize()
+        mx.clear_cache()
+    except Exception:
+        pass
+
+
 def install_embedding_cache(model: Any, capacity: int) -> Any:
     """Remember the last `capacity` vision embeddings on the model.
 
@@ -175,12 +190,22 @@ class SvgEngine:
         embed_cache_entries: int | None = None,
         gpu_lock_file: str | None = None,
         gpu_lock_wait_secs: int | None = None,
+        idle_unload_secs: float | None = None,
     ) -> None:
         self._precision = precision or os.environ.get("UNLIMITED_SVG_PRECISION", "q8")
         self._model: Any | None = None
         self._model_generation = 0
         self._lock = threading.Lock()
         self._loading_error: str | None = None
+        self._last_used = time.monotonic()
+        self._loaded_once = False
+        self._reloading = False
+        self._stop_watchdog = threading.Event()
+        self._idle_unload_secs = (
+            float(_env_int("UNLIMITED_SVG_IDLE_UNLOAD_SECS", 0))
+            if idle_unload_secs is None
+            else max(0.0, float(idle_unload_secs))
+        )
         self._cache_entries = (
             _env_int("UNLIMITED_SVG_CACHE_ENTRIES", DEFAULT_CACHE_ENTRIES)
             if cache_entries is None
@@ -214,25 +239,113 @@ class SvgEngine:
         return self._model is not None
 
     @property
+    def state(self) -> str:
+        """`loaded`, `idle`, `loading` or `error`.
+
+        `idle` means the model was resident once and is now unloaded and
+        reloadable on demand; `loading` covers the first load and a reload.
+        """
+        if self._model is not None:
+            return "loaded"
+        if self._loading_error is not None:
+            return "error"
+        if self._reloading:
+            return "loading"
+        if self._loaded_once:
+            return "idle"
+        return "loading"
+
+    @property
     def loading_error(self) -> str | None:
         return self._loading_error
 
+    @property
+    def idle_unload_secs(self) -> float:
+        return self._idle_unload_secs
+
     def attach(self, model: Any) -> None:
         """Give the engine a ready model (a test double, or a preloaded one)."""
-        self._model = install_embedding_cache(model, self._embed_cache_entries)
-        self._model_generation += 1
-        self._cache.clear()
-        self._cache_bytes = 0
+        with self._lock:
+            self._model = install_embedding_cache(model, self._embed_cache_entries)
+            self._model_generation += 1
+            self._cache.clear()
+            self._cache_bytes = 0
+            self._loading_error = None
+            self._loaded_once = True
+            self._last_used = time.monotonic()
 
     def load(self) -> None:
         """Build the model. Idempotent and safe to run on a thread."""
         try:
             model = load_model(self._precision)
         except Exception as exc:  # surfaced on /health, never swallowed
-            self._loading_error = str(exc)
+            with self._lock:
+                self._loading_error = str(exc)
             raise
         self.attach(model)
         _clear_mlx_cache()
+
+    def _ensure_loaded_locked(self) -> None:
+        """Reload an idle-unloaded model. The caller holds `_lock`.
+
+        The weights are the same offline checkpoint, so `_model_generation` and
+        the result cache survive; only the Metal work needs the shared GPU
+        flock. `_model` is assigned only after a successful load.
+        """
+        if self._model is not None:
+            return
+        self._reloading = True
+        self._loading_error = None
+        gpu_lock: int | None = None
+        try:
+            gpu_lock = _acquire_gpu_lock(self._gpu_lock_file, self._gpu_lock_wait_secs)
+            try:
+                model = load_model(self._precision)
+            except Exception as exc:
+                self._loading_error = str(exc)
+                raise
+            self._model = install_embedding_cache(model, self._embed_cache_entries)
+            self._loaded_once = True
+            self._last_used = time.monotonic()
+            _clear_mlx_cache()
+        finally:
+            _release_gpu_lock(gpu_lock)
+            self._reloading = False
+
+    def maybe_unload_idle(self, now: float | None = None) -> bool:
+        """Drop the model if it has been idle for `idle_unload_secs`.
+
+        Non-blocking: a render or reload in flight holds `_lock` and this is a
+        no-op. Caches and `_model_generation` are left intact; the embedding
+        LRU closure cycle is broken by `gc.collect()`.
+        """
+        if self._idle_unload_secs <= 0 or self._model is None:
+            return False
+        if not self._lock.acquire(blocking=False):
+            return False
+        try:
+            if self._model is None:
+                return False
+            current = time.monotonic() if now is None else now
+            if current - self._last_used < self._idle_unload_secs:
+                return False
+            self._model = None
+            gc.collect()
+            _release_mlx_cache()
+            return True
+        finally:
+            self._lock.release()
+
+    def _watchdog_loop(self) -> None:
+        interval = max(0.05, min(1.0, self._idle_unload_secs / 4.0))
+        while not self._stop_watchdog.wait(interval):
+            try:
+                self.maybe_unload_idle()
+            except Exception as exc:  # never let the watchdog thread die
+                print(f"idle unload watchdog: {exc}", flush=True)
+
+    def stop_watchdog(self) -> None:
+        self._stop_watchdog.set()
 
     def _cache_get(self, key: tuple[str, int, float, str, int]) -> str | None:
         svg = self._cache.pop(key, None)
@@ -263,8 +376,6 @@ class SvgEngine:
     ) -> tuple[str, bool]:
         from PIL import Image
 
-        if self._model is None:
-            raise RuntimeError("model not loaded")
         key = (
             hashlib.sha256(image_bytes).hexdigest(),
             int(max_tokens),
@@ -273,9 +384,12 @@ class SvgEngine:
             self._model_generation,
         )
         with self._lock:
+            self._last_used = time.monotonic()
             cached = self._cache_get(key)
             if cached is not None:
                 return cached, True
+            # A cache miss is the wake-up: load the weights back on demand.
+            self._ensure_loaded_locked()
             image = Image.open(io.BytesIO(image_bytes))
             image.load()
             # Only the actual GPU work takes the host-wide lock; cache hits
@@ -285,6 +399,7 @@ class SvgEngine:
                 svg = self._model.generate(image, temperature=temperature, max_tokens=max_tokens)
             finally:
                 _release_gpu_lock(gpu_lock)
+            self._last_used = time.monotonic()
             self._cache_put(key, svg)
             _clear_mlx_cache()
             return svg, False
@@ -315,7 +430,10 @@ def make_handler(engine: SvgEngine) -> type[BaseHTTPRequestHandler]:
 
         def do_GET(self) -> None:  # noqa: N802 — stdlib naming
             if urlsplit(self.path).path == "/health":
-                return self._json(200, {"status": "ok", "loaded": engine.loaded})
+                return self._json(
+                    200,
+                    {"status": "ok", "loaded": engine.loaded, "state": engine.state},
+                )
             return self._json(404, {"error": "not found"})
 
         def do_POST(self) -> None:  # noqa: N802 — stdlib naming
@@ -365,12 +483,21 @@ def serve(
     host: str = "127.0.0.1",
     port: int = DEFAULT_PORT,
     start_loader: Callable[[Callable[[], None]], None] | None = None,
+    start_watchdog: Callable[[Callable[[], None]], None] | None = None,
 ) -> ThreadingHTTPServer:
     """Bind and return the server. Loading is started separately so tests can
-    bind without paying for a model."""
+    bind without paying for a model. The idle watchdog is started only when
+    idle unloading is enabled; tests can inject a no-op starter."""
     server = ThreadingHTTPServer((host, port), make_handler(engine))
     starter = start_loader or (lambda fn: threading.Thread(target=fn, daemon=True).start())
     starter(engine.load)
+    if engine.idle_unload_secs > 0:
+        watchdog_starter = start_watchdog or (
+            lambda fn: threading.Thread(
+                target=fn, daemon=True, name="unlimited-svg-idle-watchdog"
+            ).start()
+        )
+        watchdog_starter(engine._watchdog_loop)  # noqa: SLF001 — same module
     return server
 
 

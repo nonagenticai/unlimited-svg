@@ -8,6 +8,9 @@
 //!     accepted BOTH as raw bytes and as `multipart/form-data`; the latter is
 //!     what an action engine with an upload slot can actually send.
 //!   * `/health/live` and `/health/ready` — the mlx-inference-server pair.
+//!     Ready is 200 for a loaded engine AND for an idle/reloading one (the
+//!     engine reloads on demand inside the POST); 503 only for initial loading
+//!     or an unreachable engine.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,7 +26,7 @@ use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
 
-use crate::engine::{Engine, EngineError};
+use crate::engine::{Engine, EngineError, EngineState};
 
 /// The default the host has always used for a full diagram.
 const DEFAULT_MAX_TOKENS: u32 = 30_000;
@@ -49,7 +52,8 @@ pub fn router(state: AppState) -> Router {
 }
 
 /// The committed contract. 200 always: `loaded` is the signal, and a probe that
-/// reads only the status code must not confuse "starting" with "dead".
+/// reads only the status code must not confuse "starting", "idle" or "dead".
+/// `loaded` stays truthful when the model is unloaded for idleness.
 async fn health(State(app): State<AppState>) -> Json<Value> {
     Json(json!({ "status": "ok", "loaded": app.engine.is_loaded() }))
 }
@@ -58,22 +62,28 @@ async fn live() -> Json<Value> {
     Json(json!({ "status": "ok" }))
 }
 
-/// Ready means loaded. A 503 here is what keeps a caller from paying the queue
-/// wait and then getting `engine_not_loaded` anyway.
+/// Ready means the engine can serve a render: loaded, or idle/reloading and
+/// reloading on demand. `loaded` remains truthful (false while idle). A 503
+/// here is only the initial weight load or an unreachable engine, and is what
+/// keeps a caller from paying the queue wait and getting `engine_not_loaded`.
 async fn ready(State(app): State<AppState>) -> Response {
-    if app.engine.is_loaded() {
-        (
-            StatusCode::OK,
-            Json(json!({ "status": "ready", "loaded": true })),
-        )
-            .into_response()
-    } else {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "status": "loading", "loaded": false })),
-        )
-            .into_response()
-    }
+    let state = app.engine.state();
+    let (code, status) = match state {
+        EngineState::Loaded | EngineState::Idle | EngineState::Reloading => {
+            (StatusCode::OK, "ready")
+        }
+        EngineState::InitialLoading => (StatusCode::SERVICE_UNAVAILABLE, "loading"),
+        EngineState::Unreachable => (StatusCode::SERVICE_UNAVAILABLE, "unreachable"),
+    };
+    (
+        code,
+        Json(json!({
+            "status": status,
+            "loaded": state == EngineState::Loaded,
+            "state": state.as_str(),
+        })),
+    )
+        .into_response()
 }
 
 #[derive(Debug, Deserialize)]

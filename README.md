@@ -10,7 +10,7 @@ Two processes, one socket:
 ```
 client ──HTTP──> unlimited-svg-server (Rust, public port)
                        │  queue (one render at a time), readiness, timeouts
-                       └──loopback──> engine (Python + MLX, weights resident)
+                       └──loopback──> engine (Python + MLX, weights resident/idle)
 ```
 
 The Rust front owns the public interface and the engine's lifecycle; the engine
@@ -21,8 +21,8 @@ split the other MLX hosts in this estate use.
 
 | route | meaning |
 |---|---|
-| `GET /health` | `{"status":"ok","loaded":bool}` — always 200; `loaded` is the signal |
-| `GET /health/ready` | 200 when the weights are resident, 503 while loading |
+| `GET /health` | `{"status":"ok","loaded":bool}` — always 200; `loaded` is the signal and is truthful while the model is idle/unloaded |
+| `GET /health/ready` | 200 when the weights are resident **or** the engine is idle/reloading on demand (`loaded` false, `state` `idle`/`reloading`); 503 only during the initial load or when the engine is unreachable |
 | `GET /health/live` | 200 while the process runs |
 | `POST /api/svg?max_tokens=30000&temperature=0` | body = image bytes (**raw** or `multipart/form-data` with a `file` part) |
 
@@ -37,6 +37,16 @@ exceeds `UNLIMITED_SVG_QUEUE_TIMEOUT_S`. Identical image bytes with the same
 `max_tokens`, `temperature` and model are answered from a bounded in-process
 cache (`"cached": true`); the process also keeps a small LRU of vision
 embeddings for interleaved images.
+
+When `UNLIMITED_SVG_IDLE_UNLOAD_SECS` is non-zero the engine drops the weights
+from memory after that many idle seconds (the result cache and embedding
+generation stay intact). `/health` keeps answering 200 with `loaded: false` and
+`state: "idle"`; a cache hit is still served without reloading, while a cache
+miss reloads the same offline weights on demand under the shared GPU lock
+(`GPU_LOCK_FILE`). Reload failures answer `500` with `loading_error`; a busy GPU
+lock answers `503` with `Retry-After`. A request that triggers a cold reload is
+bounded by the same `UNLIMITED_SVG_REQUEST_TIMEOUT_S` ceiling as the render, so
+leave room for both.
 
 ## Configuration
 
@@ -55,7 +65,8 @@ embeddings for interleaved images.
 | `UNLIMITED_SVG_CACHE_ENTRIES` | `64` | in-process result-cache entries (`0` disables) |
 | `UNLIMITED_SVG_CACHE_MAX_BYTES` | `33554432` | result-cache byte ceiling |
 | `UNLIMITED_SVG_EMBED_CACHE_ENTRIES` | `8` | vision-embedding LRU entries (`0` disables) |
-| `GPU_LOCK_FILE` | unset | shared advisory lock path; when set, a render holds an exclusive `flock` on it for its GPU work, serializing co-resident MLX services that name the same file (unset/empty disables) |
+| `UNLIMITED_SVG_IDLE_UNLOAD_SECS` | `0` | drop the weights after this many idle seconds; `0`/unset keeps them resident (a daemon watchdog starts only when non-zero) |
+| `GPU_LOCK_FILE` | unset | shared advisory lock path; when set, a render and an on-demand reload hold an exclusive `flock` on it for GPU work, serializing co-resident MLX services that name the same file (unset/empty disables) |
 | `GPU_LOCK_WAIT_SECS` | `300` | bounded wait for the shared GPU lock before answering 503; `0` tries once |
 
 ## Build and run

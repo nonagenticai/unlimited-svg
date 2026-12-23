@@ -12,11 +12,14 @@ import fcntl
 import json
 import os
 import threading
+import time
 import urllib.error
 import urllib.request
+import weakref
 
 import pytest
 
+import unlimited_svg_engine.server as server_module
 from unlimited_svg_engine.server import GpuBusyError, SvgEngine, install_embedding_cache, serve
 
 # A valid 1x1 PNG: enough for Pillow to open, which is all the engine parses.
@@ -29,6 +32,9 @@ PNG_1X1 = base64.b64decode(
 class FakeModel:
     def __init__(self) -> None:
         self.calls: list[tuple[float, int]] = []
+
+    def _embed(self, canvas):
+        return b"embedding"
 
     def generate(self, image, *, temperature: float, max_tokens: int) -> str:
         self.calls.append((temperature, max_tokens))
@@ -46,6 +52,27 @@ def server():
     try:
         yield engine, base
     finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+@pytest.fixture()
+def make_server():
+    servers = []
+
+    def _make(engine: SvgEngine) -> str:
+        httpd = serve(
+            engine,
+            port=0,
+            start_loader=lambda _fn: None,
+            start_watchdog=lambda _fn: None,
+        )
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        servers.append(httpd)
+        return f"http://127.0.0.1:{httpd.server_address[1]}"
+
+    yield _make
+    for httpd in servers:
         httpd.shutdown()
         httpd.server_close()
 
@@ -73,11 +100,11 @@ def test_health_reports_not_loaded_until_the_model_is_there(server):
     engine, base = server
     status, body = get(base, "/health")
     assert status == 200
-    assert body == {"status": "ok", "loaded": False}
+    assert body == {"status": "ok", "loaded": False, "state": "loading"}
 
     engine.attach(FakeModel())
     status, body = get(base, "/health")
-    assert (status, body["loaded"]) == (200, True)
+    assert (status, body) == (200, {"status": "ok", "loaded": True, "state": "loaded"})
 
 
 def test_the_image_renders_and_the_envelope_is_unchanged(server):
@@ -227,3 +254,294 @@ def test_gpu_lock_timeout_answers_503(tmp_path):
         httpd.server_close()
         fcntl.flock(holder, fcntl.LOCK_UN)
         os.close(holder)
+
+
+def test_idle_unload_drops_the_model_after_the_timeout():
+    engine = SvgEngine(idle_unload_secs=60)
+    model = FakeModel()
+    ref = weakref.ref(model)
+    engine.attach(model)
+    del model
+    assert engine.maybe_unload_idle(now=engine._last_used + 59) is False
+    assert engine.loaded and engine.state == "loaded"
+    assert engine.maybe_unload_idle(now=engine._last_used + 60) is True
+    assert engine.loaded is False
+    assert engine.state == "idle"
+    assert ref() is None, "gc.collect breaks the embedding-cache closure cycle"
+    assert engine.maybe_unload_idle(now=engine._last_used + 1000) is False
+
+
+def test_cache_hit_while_unloaded_needs_no_reload(monkeypatch):
+    calls = []
+
+    def fake_load(precision):
+        calls.append(precision)
+        raise AssertionError("a cache hit must not reload the model")
+
+    monkeypatch.setattr(server_module, "load_model", fake_load)
+    engine = SvgEngine(idle_unload_secs=60)
+    engine.attach(FakeModel())
+    first, cached = engine.generate_cached(PNG_1X1, 64, 0.0)
+    assert cached is False
+    assert engine.maybe_unload_idle(now=engine._last_used + 61) is True
+    assert engine.state == "idle"
+    assert engine.generate_cached(PNG_1X1, 64, 0.0) == (first, True)
+    assert calls == []
+    assert engine.loaded is False
+
+
+def test_cache_miss_while_unloaded_reloads_and_keeps_the_cache(monkeypatch):
+    loaded = []
+
+    def fake_load(precision):
+        assert precision == "q8"
+        model = FakeModel()
+        loaded.append(model)
+        return model
+
+    monkeypatch.setattr(server_module, "load_model", fake_load)
+    engine = SvgEngine(idle_unload_secs=60)
+    engine.attach(FakeModel())
+    first, cached = engine.generate_cached(PNG_1X1, 64, 0.0)
+    assert cached is False
+    generation = engine._model_generation  # noqa: SLF001
+    assert engine.maybe_unload_idle(now=engine._last_used + 61) is True
+    second, cached = engine.generate_cached(PNG_1X1, 128, 0.0)
+    assert cached is False
+    assert second.startswith("<svg")
+    assert loaded and loaded[0].calls == [(0.0, 128)]
+    assert engine.loaded and engine.state == "loaded"
+    assert engine._model._unlimited_svg_embedding_cache is True  # noqa: SLF001
+    assert engine._model_generation == generation  # noqa: SLF001
+    # The earlier cached result survived the unload/reload.
+    assert engine.generate_cached(PNG_1X1, 64, 0.0) == (first, True)
+
+
+def test_an_in_flight_render_blocks_unload():
+    started = threading.Event()
+    release = threading.Event()
+
+    class BlockingModel(FakeModel):
+        def generate(self, image, *, temperature: float, max_tokens: int) -> str:
+            started.set()
+            assert release.wait(2)
+            return super().generate(image, temperature=temperature, max_tokens=max_tokens)
+
+    engine = SvgEngine(idle_unload_secs=1)
+    engine.attach(BlockingModel())
+    result: dict[str, tuple[str, bool]] = {}
+    worker = threading.Thread(
+        target=lambda: result.setdefault("r", engine.generate_cached(PNG_1X1, 64, 0.0))
+    )
+    worker.start()
+    try:
+        assert started.wait(1)
+        assert engine.maybe_unload_idle(now=engine._last_used + 100) is False
+        assert engine.loaded
+    finally:
+        release.set()
+        worker.join(2)
+    assert result["r"][1] is False
+    assert engine.maybe_unload_idle(now=engine._last_used + 100) is True
+    assert engine.state == "idle"
+
+
+def test_reload_failure_is_surfaced_and_retried(monkeypatch):
+    fail = {"on": True}
+
+    def fake_load(precision):
+        if fail["on"]:
+            raise RuntimeError("weights missing")
+        return FakeModel()
+
+    monkeypatch.setattr(server_module, "load_model", fake_load)
+    engine = SvgEngine(idle_unload_secs=60)
+    engine.attach(FakeModel())
+    assert engine.maybe_unload_idle(now=engine._last_used + 61) is True
+    with pytest.raises(RuntimeError, match="weights missing"):
+        engine.generate_cached(PNG_1X1, 64, 0.0)
+    assert engine.loaded is False
+    assert engine.state == "error"
+    assert engine.loading_error == "weights missing"
+    fail["on"] = False
+    svg, cached = engine.generate_cached(PNG_1X1, 64, 0.0)
+    assert svg.startswith("<svg") and cached is False
+    assert engine.state == "loaded"
+    assert engine.loading_error is None
+
+
+def test_reload_failure_over_http_is_500_with_loading_error(make_server, monkeypatch):
+    def fake_load(precision):
+        raise RuntimeError("weights missing")
+
+    monkeypatch.setattr(server_module, "load_model", fake_load)
+    engine = SvgEngine(idle_unload_secs=60)
+    engine.attach(FakeModel())
+    base = make_server(engine)
+    assert engine.maybe_unload_idle(now=engine._last_used + 61) is True
+    status, body = post(base, "/api/svg?max_tokens=64&temperature=0", PNG_1X1)
+    assert status == 500
+    assert body == {"error": "weights missing", "loading_error": "weights missing"}
+    assert engine.loaded is False
+
+
+def test_reload_gpu_busy_answers_503_and_stays_unloaded(make_server, monkeypatch, tmp_path):
+    path = tmp_path / "gpu.lock"
+    monkeypatch.setattr(server_module, "load_model", lambda precision: FakeModel())
+    engine = SvgEngine(gpu_lock_file=str(path), gpu_lock_wait_secs=0, idle_unload_secs=60)
+    engine.attach(FakeModel())
+    base = make_server(engine)
+    assert engine.maybe_unload_idle(now=engine._last_used + 61) is True
+    holder = os.open(path, os.O_CREAT | os.O_RDWR, 0o644)
+    fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        req = urllib.request.Request(
+            base + "/api/svg?max_tokens=64&temperature=0",
+            data=PNG_1X1,
+            method="POST",
+            headers={"Content-Type": "image/png"},
+        )
+        with pytest.raises(urllib.error.HTTPError) as excinfo:
+            urllib.request.urlopen(req, timeout=5)
+        err = excinfo.value
+        assert err.code == 503
+        assert err.headers.get("Retry-After") == "1"
+        body = json.load(err)
+        assert "gpu busy" in body["error"]
+    finally:
+        fcntl.flock(holder, fcntl.LOCK_UN)
+        os.close(holder)
+    assert engine.loaded is False
+    assert engine.state == "idle"
+    assert engine.loading_error is None
+    status, body = post(base, "/api/svg?max_tokens=64&temperature=0", PNG_1X1)
+    assert status == 200 and body["cached"] is False
+    assert engine.state == "loaded"
+
+
+def test_http_cache_hit_works_while_idle_without_reload(make_server, monkeypatch):
+    calls = []
+    monkeypatch.setattr(server_module, "load_model", lambda precision: calls.append(precision))
+    engine = SvgEngine(idle_unload_secs=60)
+    engine.attach(FakeModel())
+    base = make_server(engine)
+    status, first = post(base, "/api/svg?max_tokens=64&temperature=0", PNG_1X1)
+    assert status == 200 and first["cached"] is False
+    assert engine.maybe_unload_idle(now=engine._last_used + 61) is True
+    status, second = post(base, "/api/svg?max_tokens=64&temperature=0", PNG_1X1)
+    assert status == 200 and second["cached"] is True
+    assert second["svg"] == first["svg"]
+    assert calls == []
+    assert engine.loaded is False
+
+
+def test_idle_unload_is_disabled_by_default(monkeypatch):
+    monkeypatch.delenv("UNLIMITED_SVG_IDLE_UNLOAD_SECS", raising=False)
+    engine = SvgEngine()
+    assert engine.idle_unload_secs == 0
+    engine.attach(FakeModel())
+    assert engine.maybe_unload_idle(now=time.monotonic() + 10**9) is False
+    assert engine.loaded is True
+
+
+def test_idle_unload_seconds_come_from_the_environment(monkeypatch):
+    monkeypatch.setenv("UNLIMITED_SVG_IDLE_UNLOAD_SECS", "300")
+    assert SvgEngine().idle_unload_secs == 300.0
+    monkeypatch.setenv("UNLIMITED_SVG_IDLE_UNLOAD_SECS", "0")
+    assert SvgEngine().idle_unload_secs == 0.0
+
+
+def test_watchdog_is_injected_only_when_idle_unload_is_enabled():
+    started = []
+    disabled = SvgEngine(idle_unload_secs=0)
+    httpd = serve(disabled, port=0, start_loader=lambda _fn: None, start_watchdog=started.append)
+    httpd.server_close()
+    assert started == []
+    enabled = SvgEngine(idle_unload_secs=60)
+    httpd = serve(enabled, port=0, start_loader=lambda _fn: None, start_watchdog=started.append)
+    httpd.server_close()
+    assert len(started) == 1
+
+
+def test_watchdog_unloads_an_idle_model():
+    engine = SvgEngine(idle_unload_secs=0.1)
+    engine.attach(FakeModel())
+    httpd = serve(engine, port=0, start_loader=lambda _fn: None)
+    try:
+        deadline = time.monotonic() + 3
+        while engine.loaded and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert engine.loaded is False
+        assert engine.state == "idle"
+    finally:
+        engine.stop_watchdog()
+        httpd.server_close()
+
+
+def test_health_state_transitions_through_idle_and_error(make_server, monkeypatch):
+    fail = {"on": True}
+
+    def fake_load(precision):
+        if fail["on"]:
+            raise RuntimeError("weights missing")
+        return FakeModel()
+
+    monkeypatch.setattr(server_module, "load_model", fake_load)
+    engine = SvgEngine(idle_unload_secs=60)
+    base = make_server(engine)
+    assert get(base, "/health") == (
+        200,
+        {"status": "ok", "loaded": False, "state": "loading"},
+    )
+    engine.attach(FakeModel())
+    assert get(base, "/health") == (
+        200,
+        {"status": "ok", "loaded": True, "state": "loaded"},
+    )
+    assert engine.maybe_unload_idle(now=engine._last_used + 61) is True
+    assert get(base, "/health") == (200, {"status": "ok", "loaded": False, "state": "idle"})
+    status, body = post(base, "/api/svg?max_tokens=64&temperature=0", PNG_1X1)
+    assert status == 500
+    assert body == {"error": "weights missing", "loading_error": "weights missing"}
+    assert get(base, "/health") == (200, {"status": "ok", "loaded": False, "state": "error"})
+    fail["on"] = False
+    status, body = post(base, "/api/svg?max_tokens=64&temperature=0", PNG_1X1)
+    assert status == 200 and body["cached"] is False
+    assert get(base, "/health") == (
+        200,
+        {"status": "ok", "loaded": True, "state": "loaded"},
+    )
+
+
+def test_health_reports_loading_during_a_reload(make_server, monkeypatch):
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_load(precision):
+        started.set()
+        assert release.wait(2)
+        return FakeModel()
+
+    monkeypatch.setattr(server_module, "load_model", slow_load)
+    engine = SvgEngine(idle_unload_secs=60)
+    engine.attach(FakeModel())
+    base = make_server(engine)
+    assert engine.maybe_unload_idle(now=engine._last_used + 61) is True
+    result: dict[str, tuple[int, dict]] = {}
+    worker = threading.Thread(
+        target=lambda: result.setdefault(
+            "r", post(base, "/api/svg?max_tokens=64&temperature=0", PNG_1X1)
+        )
+    )
+    worker.start()
+    try:
+        assert started.wait(1)
+        assert get(base, "/health") == (
+            200,
+            {"status": "ok", "loaded": False, "state": "loading"},
+        )
+    finally:
+        release.set()
+        worker.join(5)
+    assert result["r"][0] == 200
+    assert engine.state == "loaded"

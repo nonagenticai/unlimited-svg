@@ -3,11 +3,12 @@
 //! No MLX, no model, no child process: the engine boundary is the seam.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::body::{Body, Bytes};
-use axum::extract::Query;
+use axum::extract::{Query, State};
 use axum::http::{Request, StatusCode, header};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -16,7 +17,7 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 
 use unlimited_svg_server::config::Config;
-use unlimited_svg_server::engine::Engine;
+use unlimited_svg_server::engine::{Engine, EngineError, EngineState};
 use unlimited_svg_server::http::{AppState, router};
 
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\nnot-really-a-png-but-bytes-are-bytes";
@@ -36,13 +37,34 @@ fn config(engine_url: String) -> Arc<Config> {
     })
 }
 
-/// A stub engine that echoes back what it was asked, so the test can see the
-/// query and the body the front forwarded.
-async fn stub_engine() -> String {
-    async fn health() -> Json<Value> {
-        Json(json!({ "status": "ok", "loaded": true }))
+#[derive(Clone)]
+struct StubState {
+    health: Arc<Mutex<Value>>,
+    posts: Arc<AtomicUsize>,
+}
+
+struct StubEngine {
+    url: String,
+    health: Arc<Mutex<Value>>,
+    posts: Arc<AtomicUsize>,
+}
+
+/// A stub engine whose `/health` body a test can change between probes, and
+/// which counts POSTs so forwarding can be asserted.
+async fn spawn_stub(health: Value) -> StubEngine {
+    let health = Arc::new(Mutex::new(health));
+    let posts = Arc::new(AtomicUsize::new(0));
+
+    async fn health(State(stub): State<StubState>) -> Json<Value> {
+        let body = stub.health.lock().unwrap().clone();
+        Json(body)
     }
-    async fn svg(Query(query): Query<BTreeMap<String, String>>, body: Bytes) -> Json<Value> {
+    async fn svg(
+        State(stub): State<StubState>,
+        Query(query): Query<BTreeMap<String, String>>,
+        body: Bytes,
+    ) -> Json<Value> {
+        stub.posts.fetch_add(1, Ordering::SeqCst);
         Json(json!({
             "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\"/>",
             "bytes": body.len(),
@@ -53,13 +75,39 @@ async fn stub_engine() -> String {
     }
     let app = Router::new()
         .route("/health", get(health))
-        .route("/api/svg", post(svg));
+        .route("/api/svg", post(svg))
+        .with_state(StubState {
+            health: Arc::clone(&health),
+            posts: Arc::clone(&posts),
+        });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
-    format!("http://{addr}")
+    StubEngine {
+        url: format!("http://{addr}"),
+        health,
+        posts,
+    }
+}
+
+impl StubEngine {
+    fn set_health(&self, body: Value) {
+        *self.health.lock().unwrap() = body;
+    }
+
+    fn posts(&self) -> usize {
+        self.posts.load(Ordering::SeqCst)
+    }
+}
+
+/// A stub engine that echoes back what it was asked, so the test can see the
+/// query and the body the front forwarded.
+async fn stub_engine() -> String {
+    spawn_stub(json!({ "status": "ok", "loaded": true }))
+        .await
+        .url
 }
 
 async fn app_against(engine_url: String) -> (axum::Router, Arc<Engine>) {
@@ -78,6 +126,33 @@ async fn body_json(response: axum::response::Response) -> (StatusCode, Value) {
     let status = response.status();
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
     (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+async fn get_json(app: &axum::Router, uri: &str) -> (StatusCode, Value) {
+    body_json(
+        app.clone()
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap(),
+    )
+    .await
+}
+
+async fn post_svg(app: &axum::Router) -> (StatusCode, Value) {
+    body_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/svg?max_tokens=64&temperature=0")
+                    .header(header::CONTENT_TYPE, "image/png")
+                    .body(Body::from(PNG))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await
 }
 
 #[tokio::test]
@@ -102,50 +177,147 @@ async fn health_reports_the_contract_before_and_after_the_engine_is_loaded() {
     // Readiness is the half a probe must read: the front answers `/health` with
     // 200 before the weights are resident, so only 503 -> 200 distinguishes a
     // loading engine from a loaded one.
-    let (status, body) = body_json(
-        app.clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/health/ready")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap(),
-    )
-    .await;
+    let (status, body) = get_json(&app, "/health/ready").await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(body, json!({ "status": "loading", "loaded": false }));
+    assert_eq!(
+        body,
+        json!({ "status": "loading", "loaded": false, "state": "loading" })
+    );
 
     engine.refresh().await;
 
-    let (status, body) = body_json(
-        app.clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/health")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap(),
-    )
-    .await;
+    let (status, body) = get_json(&app, "/health").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body, json!({ "status": "ok", "loaded": true }));
 
-    let (status, _) = body_json(
-        app.oneshot(
-            Request::builder()
-                .uri("/health/ready")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap(),
-    )
-    .await;
+    let (status, body) = get_json(&app, "/health/ready").await;
     assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body,
+        json!({ "status": "ready", "loaded": true, "state": "loaded" })
+    );
+}
+
+#[tokio::test]
+async fn loading_to_loaded_to_idle_transitions_and_idle_posts_are_forwarded() {
+    let stub = spawn_stub(json!({ "status": "ok", "loaded": false, "state": "loading" })).await;
+    let (app, engine) = app_against(stub.url.clone()).await;
+
+    engine.refresh().await;
+    assert_eq!(engine.state(), EngineState::InitialLoading);
+    assert_eq!(
+        get_json(&app, "/health/ready").await,
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({ "status": "loading", "loaded": false, "state": "loading" })
+        )
+    );
+    let (status, body) = post_svg(&app).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body["error"], "engine_not_loaded");
+    assert_eq!(stub.posts(), 0, "initial loading must not forward the POST");
+
+    stub.set_health(json!({ "status": "ok", "loaded": true, "state": "loaded" }));
+    engine.refresh().await;
+    assert_eq!(engine.state(), EngineState::Loaded);
+    assert_eq!(
+        get_json(&app, "/health/ready").await,
+        (
+            StatusCode::OK,
+            json!({ "status": "ready", "loaded": true, "state": "loaded" })
+        )
+    );
+
+    stub.set_health(json!({ "status": "ok", "loaded": false, "state": "idle" }));
+    engine.refresh().await;
+    assert_eq!(engine.state(), EngineState::Idle);
+    assert_eq!(
+        get_json(&app, "/health").await,
+        (StatusCode::OK, json!({ "status": "ok", "loaded": false }))
+    );
+    assert_eq!(
+        get_json(&app, "/health/ready").await,
+        (
+            StatusCode::OK,
+            json!({ "status": "ready", "loaded": false, "state": "idle" })
+        )
+    );
+
+    let (status, body) = post_svg(&app).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["bytes"], PNG.len());
+    assert_eq!(
+        stub.posts(),
+        1,
+        "a POST while idle reaches the engine to reload"
+    );
+}
+
+#[tokio::test]
+async fn reloading_is_ready_and_forwards_posts() {
+    let stub = spawn_stub(json!({ "status": "ok", "loaded": true, "state": "loaded" })).await;
+    let (app, engine) = app_against(stub.url.clone()).await;
+    engine.refresh().await;
+    assert_eq!(engine.state(), EngineState::Loaded);
+
+    stub.set_health(json!({ "status": "ok", "loaded": false, "state": "loading" }));
+    engine.refresh().await;
+    assert_eq!(engine.state(), EngineState::Reloading);
+    assert_eq!(
+        get_json(&app, "/health/ready").await,
+        (
+            StatusCode::OK,
+            json!({ "status": "ready", "loaded": false, "state": "reloading" })
+        )
+    );
+
+    let (status, body) = post_svg(&app).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["bytes"], PNG.len());
+    assert_eq!(stub.posts(), 1);
+}
+
+#[tokio::test]
+async fn a_failed_idle_reload_is_still_ready_and_retries_on_the_next_post() {
+    let stub = spawn_stub(json!({ "status": "ok", "loaded": true, "state": "loaded" })).await;
+    let (app, engine) = app_against(stub.url.clone()).await;
+    engine.refresh().await;
+
+    stub.set_health(json!({ "status": "ok", "loaded": false, "state": "error" }));
+    engine.refresh().await;
+    assert_eq!(engine.state(), EngineState::Idle);
+    assert_eq!(
+        get_json(&app, "/health/ready").await,
+        (
+            StatusCode::OK,
+            json!({ "status": "ready", "loaded": false, "state": "idle" })
+        )
+    );
+    let (status, body) = post_svg(&app).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["bytes"], PNG.len());
+    assert_eq!(stub.posts(), 1);
+}
+
+#[tokio::test]
+async fn an_engine_without_a_state_field_still_drives_readiness() {
+    let stub = spawn_stub(json!({ "status": "ok", "loaded": false })).await;
+    let (app, engine) = app_against(stub.url.clone()).await;
+    engine.refresh().await;
+    assert_eq!(engine.state(), EngineState::InitialLoading);
+    let (status, _) = get_json(&app, "/health/ready").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+
+    stub.set_health(json!({ "status": "ok", "loaded": true }));
+    engine.refresh().await;
+    assert_eq!(engine.state(), EngineState::Loaded);
+    assert_eq!(
+        get_json(&app, "/health/ready").await,
+        (
+            StatusCode::OK,
+            json!({ "status": "ready", "loaded": true, "state": "loaded" })
+        )
+    );
 }
 
 #[tokio::test]
@@ -292,7 +464,21 @@ async fn a_large_document_is_refused_without_reaching_the_engine() {
 #[tokio::test]
 async fn an_unloaded_engine_is_503_and_never_a_false_success() {
     // A URL nothing listens on: the engine was never started.
-    let (app, _engine) = app_against("http://127.0.0.1:1".to_owned()).await;
+    let (app, engine) = app_against("http://127.0.0.1:1".to_owned()).await;
+    engine.refresh().await;
+    assert_eq!(engine.state(), EngineState::Unreachable);
+
+    assert_eq!(
+        get_json(&app, "/health").await,
+        (StatusCode::OK, json!({ "status": "ok", "loaded": false }))
+    );
+    assert_eq!(
+        get_json(&app, "/health/ready").await,
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({ "status": "unreachable", "loaded": false, "state": "unreachable" })
+        )
+    );
 
     let (status, body) = body_json(
         app.oneshot(
@@ -309,4 +495,16 @@ async fn an_unloaded_engine_is_503_and_never_a_false_success() {
 
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(body["error"], "engine_not_loaded");
+}
+
+#[test]
+fn an_idle_engine_is_the_only_new_state_that_accepts_requests() {
+    assert!(EngineState::Loaded.can_forward());
+    assert!(EngineState::Idle.can_forward());
+    assert!(EngineState::Reloading.can_forward());
+    assert!(!EngineState::InitialLoading.can_forward());
+    assert!(!EngineState::Unreachable.can_forward());
+    // `EngineError::NotLoaded` remains the contract string for the two
+    // non-forwardable states.
+    assert_eq!(EngineError::NotLoaded.to_string(), "engine_not_loaded");
 }
