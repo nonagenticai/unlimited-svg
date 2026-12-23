@@ -14,6 +14,8 @@ the weights are resident.
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import hashlib
 import io
 import json
@@ -36,6 +38,54 @@ DEFAULT_PORT = 19_213
 DEFAULT_CACHE_ENTRIES = 64
 DEFAULT_CACHE_MAX_BYTES = 32 * 1024 * 1024
 DEFAULT_EMBED_CACHE_ENTRIES = 8
+DEFAULT_GPU_LOCK_WAIT_SECS = 300
+
+
+class GpuBusyError(RuntimeError):
+    """The shared cross-process GPU lock stayed held for the whole wait."""
+
+    def __init__(self, path: str, waited_secs: int) -> None:
+        super().__init__(f"gpu busy: another MLX service holds {path} (waited {waited_secs} s)")
+        self.retry_after_secs = max(1, waited_secs)
+
+
+def _acquire_gpu_lock(path: str | None, wait_secs: int) -> int | None:
+    """Take an exclusive advisory lock on `path`, or return None when disabled.
+
+    Co-resident MLX services that name the same file serialize their GPU work
+    instead of time-slicing one Metal GPU. Open/syscall failures fail open with
+    a log line so a bad path cannot take rendering down.
+    """
+    if not path:
+        return None
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o644)
+    except OSError as exc:
+        print(f"cannot open GPU lock {path}: {exc}; proceeding without it", flush=True)
+        return None
+    deadline = time.monotonic() + wait_secs
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                os.close(fd)
+                raise GpuBusyError(path, wait_secs) from None
+            time.sleep(0.05)
+        except OSError as exc:
+            os.close(fd)
+            print(f"cannot lock GPU lock {path}: {exc}; proceeding without it", flush=True)
+            return None
+
+
+def _release_gpu_lock(fd: int | None) -> None:
+    if fd is None:
+        return
+    with contextlib.suppress(OSError):
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    with contextlib.suppress(OSError):
+        os.close(fd)
 
 
 def _env_int(name: str, default: int) -> int:
@@ -123,6 +173,8 @@ class SvgEngine:
         cache_entries: int | None = None,
         cache_max_bytes: int | None = None,
         embed_cache_entries: int | None = None,
+        gpu_lock_file: str | None = None,
+        gpu_lock_wait_secs: int | None = None,
     ) -> None:
         self._precision = precision or os.environ.get("UNLIMITED_SVG_PRECISION", "q8")
         self._model: Any | None = None
@@ -146,6 +198,16 @@ class SvgEngine:
         )
         self._cache: OrderedDict[tuple[str, int, float, str, int], str] = OrderedDict()
         self._cache_bytes = 0
+        self._gpu_lock_file = (
+            (os.environ.get("GPU_LOCK_FILE", "").strip() or None)
+            if gpu_lock_file is None
+            else (gpu_lock_file.strip() or None)
+        )
+        self._gpu_lock_wait_secs = (
+            _env_int("GPU_LOCK_WAIT_SECS", DEFAULT_GPU_LOCK_WAIT_SECS)
+            if gpu_lock_wait_secs is None
+            else max(0, gpu_lock_wait_secs)
+        )
 
     @property
     def loaded(self) -> bool:
@@ -216,7 +278,13 @@ class SvgEngine:
                 return cached, True
             image = Image.open(io.BytesIO(image_bytes))
             image.load()
-            svg = self._model.generate(image, temperature=temperature, max_tokens=max_tokens)
+            # Only the actual GPU work takes the host-wide lock; cache hits
+            # above never wait for another service's render.
+            gpu_lock = _acquire_gpu_lock(self._gpu_lock_file, self._gpu_lock_wait_secs)
+            try:
+                svg = self._model.generate(image, temperature=temperature, max_tokens=max_tokens)
+            finally:
+                _release_gpu_lock(gpu_lock)
             self._cache_put(key, svg)
             _clear_mlx_cache()
             return svg, False
@@ -230,11 +298,18 @@ def make_handler(engine: SvgEngine) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
-        def _json(self, code: int, payload: dict[str, Any]) -> None:
+        def _json(
+            self,
+            code: int,
+            payload: dict[str, Any],
+            headers: dict[str, str] | None = None,
+        ) -> None:
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             self.send_response(code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
+            for name, value in (headers or {}).items():
+                self.send_header(name, value)
             self.end_headers()
             self.wfile.write(body)
 
@@ -269,6 +344,12 @@ def make_handler(engine: SvgEngine) -> type[BaseHTTPRequestHandler]:
                         "seconds": round(elapsed, 2),
                         "cached": cached,
                     },
+                )
+            except GpuBusyError as exc:
+                return self._json(
+                    503,
+                    {"error": str(exc)},
+                    headers={"Retry-After": str(exc.retry_after_secs)},
                 )
             except Exception as exc:  # the message is the caller's only debug
                 return self._json(500, {"error": str(exc), "loading_error": engine.loading_error})
