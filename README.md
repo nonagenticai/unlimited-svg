@@ -36,7 +36,11 @@ One render runs at a time. A second request queues and answers `504` if the wait
 exceeds `UNLIMITED_SVG_QUEUE_TIMEOUT_S`. Identical image bytes with the same
 `max_tokens`, `temperature` and model are answered from a bounded in-process
 cache (`"cached": true`); the process also keeps a small LRU of vision
-embeddings for interleaved images.
+embeddings for interleaved images. A client disconnect does not cancel an
+in-flight render: the engine's blocking MLX call has no cancellation hook, so
+the render finishes and its result stays in the cache for the next request;
+the failed response write is logged as one line and the connection is closed
+cleanly.
 
 When `UNLIMITED_SVG_IDLE_UNLOAD_SECS` is non-zero the engine drops the weights
 from memory after that many idle seconds (the result cache and embedding
@@ -61,8 +65,8 @@ exponential backoff (reset after a healthy run).
 | `UNLIMITED_SVG_ENGINE_BIN` | `/usr/bin/python3` | interpreter that runs the engine |
 | `UNLIMITED_SVG_ENGINE_SCRIPT` | `engine` | engine entry point passed to the interpreter |
 | `UNLIMITED_SVG_ENGINE_SPAWN` | `1` | `0` supervises nothing (external engine) |
-| `UNLIMITED_SVG_READY_TIMEOUT_S` | `900` | how long a load may take before it is logged |
-| `UNLIMITED_SVG_REQUEST_TIMEOUT_S` | `900` | one render's ceiling |
+| `UNLIMITED_SVG_READY_TIMEOUT_S` | `900` | how long the initial load may take before the supervisor restarts the engine |
+| `UNLIMITED_SVG_REQUEST_TIMEOUT_S` | `900` | the front's ceiling for one engine request (reload + render) |
 | `UNLIMITED_SVG_QUEUE_TIMEOUT_S` | `1800` | how long a request may wait for the slot |
 | `UNLIMITED_SVG_MAX_UPLOAD_BYTES` | `33554432` | largest accepted image |
 | `UNLIMITED_SVG_PRECISION` | `q8` | engine checkpoint precision (`q8`; matches the published weights) |
@@ -90,6 +94,7 @@ The weights are `anionex/Unlimited-SVG-MLX-Q8` (~3.3 GiB, Q8 affine). Set
 
 ```bash
 cargo test --manifest-path rust/Cargo.toml   # the front, against a stub engine
+uv sync --project engine --frozen --extra dev
 uv run --project engine pytest -q            # the engine, against a model double
 ```
 

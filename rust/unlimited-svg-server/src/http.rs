@@ -9,8 +9,8 @@
 //!     what an action engine with an upload slot can actually send.
 //!   * `/health/live` and `/health/ready` — the mlx-inference-server pair.
 //!     Ready is 200 for a loaded engine AND for an idle/reloading one (the
-//!     engine reloads on demand inside the POST); 503 only for initial loading
-//!     or an unreachable engine.
+//!     engine reloads on demand inside the POST); 503 only for initial loading,
+//!     a failed initial load, or an unreachable engine.
 
 use std::sync::Arc;
 use std::time::Duration;

@@ -17,4 +17,7 @@ With `UNLIMITED_SVG_IDLE_UNLOAD_SECS` set above zero the weights are dropped
 after that many idle seconds and loaded again on demand from a cache miss (one
 GPU flock acquisition covers reload + render); cache hits are answered while
 unloaded without reloading. Idle unload and reload start/result/duration are
-logged with UTC timestamps.
+logged with UTC timestamps. A client disconnect during a render does not cancel
+the blocking MLX call (it has no cancellation callback): the render finishes
+and its result stays cached, the broken response write is logged as one line,
+and the connection is closed without a traceback.

@@ -12,6 +12,8 @@ import fcntl
 import json
 import os
 import re
+import socket
+import struct
 import threading
 import time
 import urllib.error
@@ -787,3 +789,120 @@ def test_initial_load_failure_is_surfaced_and_retried_over_http(make_server, mon
     status, body = post(base, "/api/svg?max_tokens=64&temperature=0", PNG_1X1)
     assert status == 200 and body["cached"] is False
     assert get(base, "/health") == (200, health_body("loaded", True))
+
+
+def _start_test_server(engine: SvgEngine, monkeypatch, logs: list[str]) -> tuple:
+    """Start a server on an ephemeral port, recording `_log` lines and
+    socketserver's unhandled-error callback (which would print a traceback)."""
+    original_log = server_module._log
+
+    def recording_log(message: str) -> None:
+        logs.append(message)
+        original_log(message)
+
+    monkeypatch.setattr(server_module, "_log", recording_log)
+    httpd = serve(engine, port=0, start_loader=lambda _fn: None, start_watchdog=lambda _fn: None)
+    unhandled: list[object] = []
+    httpd.handle_error = lambda request, client_address: unhandled.append(  # type: ignore[method-assign]
+        (request, client_address)
+    )
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    return httpd, unhandled
+
+
+def _raw_post(port: int, body: bytes, declared_length: int | None = None) -> socket.socket:
+    sock = socket.create_connection(("127.0.0.1", port), timeout=3)
+    length = len(body) if declared_length is None else declared_length
+    head = (
+        "POST /api/svg?max_tokens=64&temperature=0 HTTP/1.1\r\n"
+        "Host: 127.0.0.1\r\n"
+        "Content-Type: image/png\r\n"
+        f"Content-Length: {length}\r\n"
+        "Connection: close\r\n"
+        "\r\n"
+    ).encode("ascii")
+    sock.sendall(head + body)
+    return sock
+
+
+def test_client_disconnect_during_render_writes_no_traceback_and_finishes_the_render(
+    monkeypatch, capfd
+):
+    started = threading.Event()
+    release = threading.Event()
+
+    class BlockingModel(FakeModel):
+        def generate(self, image, *, temperature: float, max_tokens: int) -> str:
+            started.set()
+            assert release.wait(3)
+            return super().generate(image, temperature=temperature, max_tokens=max_tokens)
+
+    logs: list[str] = []
+    engine = SvgEngine()
+    engine.attach(BlockingModel())
+    httpd, unhandled = _start_test_server(engine, monkeypatch, logs)
+    port = httpd.server_address[1]
+    base = f"http://127.0.0.1:{port}"
+    try:
+        sock = _raw_post(port, PNG_1X1)
+        # Linger 0 makes close send RST, so the late response write fails.
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        assert started.wait(2), "the render reached the model"
+        sock.close()
+        time.sleep(0.1)
+        release.set()
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline and not any(
+            "client disconnected while writing response" in line for line in logs
+        ):
+            time.sleep(0.01)
+        assert any("client disconnected while writing response" in line for line in logs), logs
+
+        # The render ran to completion: the same request is now a cache hit.
+        status, body = post(base, "/api/svg?max_tokens=64&temperature=0", PNG_1X1)
+        assert status == 200 and body["cached"] is True
+        assert get(base, "/health")[0] == 200
+        assert unhandled == []
+        captured = capfd.readouterr()
+        assert "Traceback" not in captured.err
+        assert "Traceback" not in captured.out
+        disconnect_logs = [
+            line for line in logs if "client disconnected while writing response" in line
+        ]
+        assert len(disconnect_logs) == 1
+        assert "\n" not in disconnect_logs[0]
+    finally:
+        release.set()
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_client_disconnect_while_reading_body_is_clean_and_next_request_works(monkeypatch, capfd):
+    logs: list[str] = []
+    engine = SvgEngine()
+    model = FakeModel()
+    engine.attach(model)
+    httpd, unhandled = _start_test_server(engine, monkeypatch, logs)
+    port = httpd.server_address[1]
+    base = f"http://127.0.0.1:{port}"
+    try:
+        sock = _raw_post(port, PNG_1X1, declared_length=len(PNG_1X1) + 64)
+        sock.close()
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline and not any(
+            "client disconnected while reading request body" in line for line in logs
+        ):
+            time.sleep(0.01)
+        assert any("client disconnected while reading request body" in line for line in logs), logs
+        assert model.calls == [], "a truncated image body must not be rendered"
+
+        status, body = post(base, "/api/svg?max_tokens=64&temperature=0", PNG_1X1)
+        assert status == 200 and body["cached"] is False
+        assert get(base, "/health")[0] == 200
+        assert unhandled == []
+        captured = capfd.readouterr()
+        assert "Traceback" not in captured.err
+        assert "Traceback" not in captured.out
+    finally:
+        httpd.shutdown()
+        httpd.server_close()

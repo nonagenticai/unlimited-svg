@@ -75,8 +75,8 @@ impl EngineState {
 
 #[derive(Debug)]
 pub enum EngineError {
-    /// The engine is up but the model has not finished its first load, or it
-    /// is unreachable. Idle/reloading engines accept the POST instead.
+    /// The engine is still initial-loading, its initial load failed, or it is
+    /// unreachable. Idle/reloading engines accept the POST instead.
     NotLoaded,
     /// The engine process answered nothing at all.
     Unreachable(String),

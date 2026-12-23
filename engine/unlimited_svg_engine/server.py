@@ -1,7 +1,7 @@
 """The MLX engine behind the Rust front.
 
 One process, one model, one request at a time. The front owns the public socket
-and the queue; this server binds loopback only and does exactly three things:
+and the queue; this server binds loopback only and does exactly two things:
 
     GET  /health   -> {"status": "ok", "loaded": bool, "state": str,
                        "idle_unloads": int, "reloads": int} (+ loading_error on error)
@@ -15,6 +15,11 @@ weights are dropped after that many idle seconds and loaded again on demand
 under the shared GPU lock; cached renders still work while unloaded. A cache
 miss takes ONE GPU lock acquisition across reload + render, and the startup
 load takes the same lock while serialized with requests.
+
+A client disconnect during a render does not cancel it: `model.generate` is a
+blocking Python/MLX call with no cancellation callback, so the render finishes
+(and its result stays cached). The broken response write is logged as one line
+and the connection is closed; the handler and server stay healthy.
 """
 
 from __future__ import annotations
@@ -472,6 +477,19 @@ def make_handler(engine: SvgEngine) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
+        def _client_disconnected(self, where: str, exc: BaseException | None = None) -> None:
+            self.close_connection = True
+            detail = f": {type(exc).__name__}" if exc is not None else ""
+            _log(f"client disconnected while {where}{detail}")
+
+        def handle(self) -> None:
+            """Keep a peer disconnect from reaching socketserver.handle_error,
+            which would print a traceback for a normal aborted client."""
+            try:
+                super().handle()
+            except ConnectionError as exc:
+                self._client_disconnected("handling request", exc)
+
         def _json(
             self,
             code: int,
@@ -479,13 +497,33 @@ def make_handler(engine: SvgEngine) -> type[BaseHTTPRequestHandler]:
             headers: dict[str, str] | None = None,
         ) -> None:
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-            self.send_response(code)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            for name, value in (headers or {}).items():
-                self.send_header(name, value)
-            self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                for name, value in (headers or {}).items():
+                    self.send_header(name, value)
+                self.end_headers()
+                self.wfile.write(body)
+            except ConnectionError as exc:
+                # The client went away (often during a long render); there is
+                # nobody to tell, so close cleanly with one concise log line.
+                self._client_disconnected("writing response", exc)
+
+        def _read_body(self, size: int) -> bytes | None:
+            try:
+                data = self.rfile.read(size)
+            except ConnectionError as exc:
+                self._client_disconnected("reading request body", exc)
+                return None
+            if len(data) != size:
+                self.close_connection = True
+                _log(
+                    "client disconnected while reading request body: "
+                    f"got {len(data)} of {size} bytes"
+                )
+                return None
+            return data
 
         def do_GET(self) -> None:  # noqa: N802 — stdlib naming
             if urlsplit(self.path).path == "/health":
@@ -511,12 +549,18 @@ def make_handler(engine: SvgEngine) -> type[BaseHTTPRequestHandler]:
                 size = 0
             if not 0 < size <= MAX_UPLOAD:
                 return self._json(400, {"error": f"image body required (max {MAX_UPLOAD} bytes)"})
-            data = self.rfile.read(size)
+            data = self._read_body(size)
+            if data is None:
+                return
             query = parse_qs(url.query)
             try:
                 max_tokens = int(query.get("max_tokens", [str(DEFAULT_MAX_TOKENS)])[-1])
                 temperature = float(query.get("temperature", ["0"])[-1])
                 started = time.perf_counter()
+                # Not cancellable on disconnect: model.generate is a blocking
+                # Python/MLX call with no cancellation callback, and killing a
+                # thread is unsafe. Let it finish so the result stays cached;
+                # _json swallows the broken pipe if the peer already left.
                 svg, cached = engine.generate_cached(data, max_tokens, temperature)
                 elapsed = time.perf_counter() - started
                 return self._json(
