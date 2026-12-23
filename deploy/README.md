@@ -67,8 +67,9 @@ the status code of `/health` is reading the wrong thing.
 
 To reclaim memory between requests, set `UNLIMITED_SVG_IDLE_UNLOAD_SECS` (default
 `0`, disabled) in the launchd unit's environment. A cache miss wakes the engine
-and reloads inside the same `UNLIMITED_SVG_REQUEST_TIMEOUT_S` (default 900 s)
-ceiling as the render.
+and reloads inside the same end-to-end `UNLIMITED_SVG_REQUEST_TIMEOUT_S`
+(default 900 s, measured from request arrival including queue wait) ceiling as
+the render.
 
 ## Upgrades
 

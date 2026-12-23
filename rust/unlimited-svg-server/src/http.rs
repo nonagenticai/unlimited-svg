@@ -17,19 +17,23 @@ use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, FromRequest, Multipart, Query, Request, State};
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout};
 
+use crate::config::{MAX_MAX_TOKENS, render_reserve};
 use crate::engine::{Engine, EngineError, EngineState};
 
 /// The default the host has always used for a full diagram.
 const DEFAULT_MAX_TOKENS: u32 = 30_000;
+/// Bounded hint for callers when the queue refuses a request. The engine uses
+/// the same 30 s hint for a busy shared GPU lock.
+const QUEUE_RETRY_AFTER_SECS: &str = "30";
 
 #[derive(Clone)]
 pub struct AppState {
@@ -39,6 +43,9 @@ pub struct AppState {
     pub queue: Arc<Semaphore>,
     pub max_upload: usize,
     pub queue_timeout: Duration,
+    /// End-to-end ceiling measured from request arrival: queue wait plus the
+    /// engine's lock wait, reload and render.
+    pub request_timeout: Duration,
 }
 
 pub fn router(state: AppState) -> Router {
@@ -101,8 +108,24 @@ async fn svg(
     Query(params): Query<SvgParams>,
     req: Request,
 ) -> Response {
+    // The end-to-end budget starts at request arrival, not after the queue.
+    let arrived = Instant::now();
     let max_tokens = params.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS);
     let temperature = params.temperature.unwrap_or(0.0);
+
+    if !(1..=MAX_MAX_TOKENS).contains(&max_tokens) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": format!("max_tokens must be between 1 and {MAX_MAX_TOKENS}")
+            })),
+        )
+            .into_response();
+    }
+    let reserve = render_reserve(max_tokens);
+    if reserve > app.request_timeout {
+        return render_budget_exceeded(max_tokens, reserve, app.request_timeout);
+    }
 
     let multipart = req
         .headers()
@@ -140,29 +163,40 @@ async fn svg(
             .into_response();
     }
 
-    // Queue first, then call: a request that cannot get the slot in time must
-    // not start a 900-second render behind it.
-    let permit = match timeout(app.queue_timeout, app.queue.clone().acquire_owned()).await {
-        Ok(Ok(permit)) => permit,
-        Ok(Err(_)) => {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({ "error": "queue_closed" })),
-            )
-                .into_response();
+    // Queue first, then call. The wait is bounded both by the configured queue
+    // timeout and by what remains of the end-to-end budget after reserving the
+    // estimated render, so a request that cannot fit never starts a render
+    // behind its caller's timeout.
+    let elapsed = arrived.elapsed();
+    let remaining_total = app.request_timeout.saturating_sub(elapsed);
+    if remaining_total < reserve {
+        return render_budget_exceeded(max_tokens, reserve, remaining_total);
+    }
+    let queue_wait = app.queue_timeout.min(remaining_total - reserve);
+    let permit = if queue_wait.is_zero() {
+        match app.queue.clone().try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(tokio::sync::TryAcquireError::Closed) => return queue_error("queue_closed"),
+            Err(tokio::sync::TryAcquireError::NoPermits) => {
+                return queue_error("queue_timeout");
+            }
         }
-        Err(_) => {
-            return (
-                StatusCode::GATEWAY_TIMEOUT,
-                Json(json!({ "error": "queue_timeout" })),
-            )
-                .into_response();
+    } else {
+        match timeout(queue_wait, app.queue.clone().acquire_owned()).await {
+            Ok(Ok(permit)) => permit,
+            Ok(Err(_)) => return queue_error("queue_closed"),
+            Err(_) => return queue_error("queue_timeout"),
         }
     };
 
+    let engine_budget = app.request_timeout.saturating_sub(arrived.elapsed());
+    if engine_budget < reserve {
+        drop(permit);
+        return queue_error("queue_timeout");
+    }
     let answer = app
         .engine
-        .generate(image.to_vec(), max_tokens, temperature)
+        .generate(image.to_vec(), max_tokens, temperature, engine_budget)
         .await;
     drop(permit);
     match answer {
@@ -171,33 +205,80 @@ async fn svg(
             Json(body),
         )
             .into_response(),
-        Err(EngineError::NotLoaded) => (
+        Err(err) => engine_error_response(err),
+    }
+}
+
+/// The engine's own failure (a partial generation, a bad image) passes through
+/// with its message intact: that text is what a caller debugs. `Retry-After`
+/// from a busy engine is preserved for the caller instead of being dropped.
+fn engine_error_response(err: EngineError) -> Response {
+    match err {
+        EngineError::NotLoaded => (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({ "error": "engine_not_loaded" })),
         )
             .into_response(),
-        Err(EngineError::Unreachable(detail)) => (
+        EngineError::Unreachable(detail) => (
             StatusCode::BAD_GATEWAY,
             Json(json!({ "error": "engine_unreachable", "detail": detail })),
         )
             .into_response(),
-        Err(EngineError::Timeout(detail)) => (
+        EngineError::Timeout(detail) => (
             StatusCode::GATEWAY_TIMEOUT,
             Json(json!({ "error": "engine_timeout", "detail": detail })),
         )
             .into_response(),
-        // The engine's own failure (a partial generation, a bad image) passes
-        // through with its message intact: that text is what a caller debugs.
-        Err(EngineError::Upstream(status, detail)) => {
+        EngineError::Upstream {
+            status,
+            body: detail,
+            retry_after,
+        } => {
             let body =
                 serde_json::from_str(&detail).unwrap_or_else(|_| json!({ "error": detail.trim() }));
-            (
+            let mut response = (
                 StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
                 Json(body),
             )
-                .into_response()
+                .into_response();
+            if let Some(value) = retry_after
+                && let Ok(header_value) = HeaderValue::from_str(&value)
+            {
+                response
+                    .headers_mut()
+                    .insert(header::RETRY_AFTER, header_value);
+            }
+            response
         }
     }
+}
+
+fn queue_error(code: &'static str) -> Response {
+    let mut response = (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({ "error": code })),
+    )
+        .into_response();
+    response.headers_mut().insert(
+        header::RETRY_AFTER,
+        HeaderValue::from_static(QUEUE_RETRY_AFTER_SECS),
+    );
+    response
+}
+
+fn render_budget_exceeded(max_tokens: u32, reserve: Duration, budget: Duration) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({
+            "error": "render_budget_exceeded",
+            "detail": format!(
+                "max_tokens={max_tokens} reserves {:.1}s but only {:.1}s of request budget remains",
+                reserve.as_secs_f64(),
+                budget.as_secs_f64()
+            ),
+        })),
+    )
+        .into_response()
 }
 
 /// The first byte-carrying part, preferring the one named `file`.
@@ -256,4 +337,45 @@ async fn image_part(req: Request, max_upload: usize) -> Result<Bytes, Response> 
             .into_response());
     }
     Ok(image)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn engine_timeout_maps_to_504_and_upstream_preserves_retry_after() {
+        let timeout = engine_error_response(EngineError::Timeout("slow".into()));
+        assert_eq!(timeout.status(), StatusCode::GATEWAY_TIMEOUT);
+
+        let busy = engine_error_response(EngineError::Upstream {
+            status: 503,
+            body: r#"{"error":"gpu busy"}"#.into(),
+            retry_after: Some("30".into()),
+        });
+        assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            busy.headers()
+                .get(header::RETRY_AFTER)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "30"
+        );
+    }
+
+    #[test]
+    fn queue_error_is_bounded_503_with_retry_after() {
+        let response = queue_error("queue_timeout");
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::RETRY_AFTER)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "30"
+        );
+    }
 }

@@ -24,6 +24,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         queue: Arc::new(Semaphore::new(1)),
         max_upload: cfg.max_upload,
         queue_timeout: cfg.queue_timeout,
+        request_timeout: cfg.request_timeout,
     };
 
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", cfg.port)).await?;
