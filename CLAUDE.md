@@ -21,10 +21,20 @@ inherited from the other MLX hosts here.
 ## The API is a contract
 
 `GET /health` returns `{"status":"ok","loaded":bool}` and **200 even before the
-model loads** — the field is the signal. A plist or a probe that reads only the
+model loads** — the field is the signal and stays truthful when the model is
+unloaded for idleness (`loaded: false`). A plist or a probe that reads only the
 status code is reading the wrong thing. `POST /api/svg` accepts raw bytes and
 multipart; both are load-bearing (one is the historical shape, the other is what
 an action engine with an upload slot can send).
+
+`/health/ready` is 200 when the weights are resident **or** the engine is
+idle/reloading on demand (`loaded: false`, `state: idle`/`reloading`), and 503
+only for the initial load or an unreachable engine. The engine's own `/health`
+adds `state: loaded|idle|loading|error`. With `UNLIMITED_SVG_IDLE_UNLOAD_SECS`
+non-zero (default `0`, disabled) the engine drops the weights after that many
+idle seconds; cache hits are still served while unloaded, and a cache miss
+reloads on demand under the shared GPU flock. Only initial-loading/unreachable
+answer `engine_not_loaded`; idle/reloading engines receive the POST.
 
 ## Public repository
 

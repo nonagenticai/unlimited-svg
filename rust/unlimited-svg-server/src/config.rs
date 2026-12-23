@@ -16,7 +16,9 @@ pub const DEFAULT_ENGINE_PORT: u16 = 19213;
 pub const DEFAULT_MAX_UPLOAD: usize = 32 * 1024 * 1024;
 /// A cold model load is minutes on a 16 GB mini, not seconds.
 pub const DEFAULT_READY_TIMEOUT: Duration = Duration::from_secs(900);
-/// The engine's own ceiling for one render; the front never outlives it.
+/// The engine's own ceiling for one render; the front never outlives it. A
+/// cache miss on an idle-unloaded engine reloads the weights inside this same
+/// budget, so leave room for a cold load plus the render.
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(900);
 /// How long a second request waits for the one slot before giving up with 504.
 /// One SVG is served at a time; the queue is the engine's lock, restated here.
