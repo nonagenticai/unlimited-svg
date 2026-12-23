@@ -75,7 +75,7 @@ exponential backoff (reset after a healthy run).
 | `UNLIMITED_SVG_EMBED_CACHE_ENTRIES` | `8` | vision-embedding LRU entries (`0` disables) |
 | `UNLIMITED_SVG_IDLE_UNLOAD_SECS` | `0` | drop the weights after this many idle seconds; `0`/unset keeps them resident (a daemon watchdog starts only when non-zero) |
 | `GPU_LOCK_FILE` | unset | shared advisory lock path; when set, a render and an on-demand reload hold an exclusive `flock` on it for GPU work, serializing co-resident MLX services that name the same file (unset/empty disables) |
-| `GPU_LOCK_WAIT_SECS` | `300` | bounded wait for the shared GPU lock before answering 503; `0` tries once |
+| `GPU_LOCK_WAIT_SECS` | `300` | bounded wait for the shared GPU lock before answering 503; `0` tries once. Per request the engine caps this further so a wait plus a conservative reload/render estimate stays inside `UNLIMITED_SVG_REQUEST_TIMEOUT_S` (50 tok/s floor, 15 s overhead, 10 s margin) |
 
 ## Build and run
 

@@ -21,3 +21,10 @@ logged with UTC timestamps. A client disconnect during a render does not cancel
 the blocking MLX call (it has no cancellation callback): the render finishes
 and its result stays cached, the broken response write is logged as one line,
 and the connection is closed without a traceback.
+
+When the shared GPU lock is held by another MLX service, the wait is bounded
+both by `GPU_LOCK_WAIT_SECS` and by the room left in
+`UNLIMITED_SVG_REQUEST_TIMEOUT_S` after a conservative reload/render estimate
+(15 s overhead plus `max_tokens / 50` seconds). A long render therefore answers
+503 quickly instead of consuming the front's request timeout and leaving an
+orphaned render holding the GPU; cache hits still bypass the lock entirely.
