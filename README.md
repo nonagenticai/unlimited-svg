@@ -55,6 +55,8 @@ embeddings for interleaved images.
 | `UNLIMITED_SVG_CACHE_ENTRIES` | `64` | in-process result-cache entries (`0` disables) |
 | `UNLIMITED_SVG_CACHE_MAX_BYTES` | `33554432` | result-cache byte ceiling |
 | `UNLIMITED_SVG_EMBED_CACHE_ENTRIES` | `8` | vision-embedding LRU entries (`0` disables) |
+| `GPU_LOCK_FILE` | unset | shared advisory lock path; when set, a render holds an exclusive `flock` on it for its GPU work, serializing co-resident MLX services that name the same file (unset/empty disables) |
+| `GPU_LOCK_WAIT_SECS` | `300` | bounded wait for the shared GPU lock before answering 503; `0` tries once |
 
 ## Build and run
 

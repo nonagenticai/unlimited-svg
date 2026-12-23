@@ -8,14 +8,16 @@ even install, which is why the MLX stack lives in an optional extra.
 from __future__ import annotations
 
 import base64
+import fcntl
 import json
+import os
 import threading
 import urllib.error
 import urllib.request
 
 import pytest
 
-from unlimited_svg_engine.server import SvgEngine, install_embedding_cache, serve
+from unlimited_svg_engine.server import GpuBusyError, SvgEngine, install_embedding_cache, serve
 
 # A valid 1x1 PNG: enough for Pillow to open, which is all the engine parses.
 PNG_1X1 = base64.b64decode(
@@ -171,3 +173,57 @@ def test_embedding_cache_reuses_multiple_images():
     assert model.calls == 3
     assert model._embed(b) == ("embedding", b"b")
     assert model.calls == 4
+
+
+def test_shared_gpu_lock_blocks_a_second_engine(tmp_path):
+    path = tmp_path / "gpu.lock"
+    started = threading.Event()
+    release = threading.Event()
+
+    class BlockingModel(FakeModel):
+        def generate(self, image, *, temperature: float, max_tokens: int) -> str:
+            started.set()
+            release.wait(2)
+            return super().generate(image, temperature=temperature, max_tokens=max_tokens)
+
+    engine_a = SvgEngine(gpu_lock_file=str(path), gpu_lock_wait_secs=3)
+    engine_b = SvgEngine(gpu_lock_file=str(path), gpu_lock_wait_secs=0)
+    engine_a.attach(BlockingModel())
+    engine_b.attach(FakeModel())
+    result: dict[str, tuple[str, bool]] = {}
+    worker = threading.Thread(
+        target=lambda: result.setdefault("a", engine_a.generate_cached(PNG_1X1, 64, 0.0))
+    )
+    worker.start()
+    try:
+        assert started.wait(1), "first engine reached the model"
+        with pytest.raises(GpuBusyError):
+            engine_b.generate_cached(PNG_1X1, 64, 0.0)
+        release.set()
+        worker.join(2)
+        assert result["a"][1] is False
+        assert engine_b.generate_cached(PNG_1X1, 64, 0.0)[1] is False
+    finally:
+        release.set()
+        worker.join(2)
+
+
+def test_gpu_lock_timeout_answers_503(tmp_path):
+    path = tmp_path / "gpu.lock"
+    holder = os.open(path, os.O_CREAT | os.O_RDWR, 0o644)
+    fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    engine = SvgEngine(gpu_lock_file=str(path), gpu_lock_wait_secs=0)
+    engine.attach(FakeModel())
+    httpd = serve(engine, port=0, start_loader=lambda _fn: None)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{httpd.server_address[1]}"
+    try:
+        status, body = post(base, "/api/svg?max_tokens=64&temperature=0", PNG_1X1)
+        assert status == 503
+        assert "gpu busy" in body["error"]
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        fcntl.flock(holder, fcntl.LOCK_UN)
+        os.close(holder)
