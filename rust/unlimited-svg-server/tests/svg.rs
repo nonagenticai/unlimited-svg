@@ -51,15 +51,15 @@ struct StubEngine {
 
 /// A stub engine whose `/health` body a test can change between probes, and
 /// which counts POSTs so forwarding can be asserted.
-async fn spawn_stub(health: Value) -> StubEngine {
-    let health = Arc::new(Mutex::new(health));
-    let posts = Arc::new(AtomicUsize::new(0));
+async fn spawn_stub(health_body: Value) -> StubEngine {
+    let health_state = Arc::new(Mutex::new(health_body));
+    let post_count = Arc::new(AtomicUsize::new(0));
 
-    async fn health(State(stub): State<StubState>) -> Json<Value> {
+    async fn health_handler(State(stub): State<StubState>) -> Json<Value> {
         let body = stub.health.lock().unwrap().clone();
         Json(body)
     }
-    async fn svg(
+    async fn svg_handler(
         State(stub): State<StubState>,
         Query(query): Query<BTreeMap<String, String>>,
         body: Bytes,
@@ -74,11 +74,11 @@ async fn spawn_stub(health: Value) -> StubEngine {
         }))
     }
     let app = Router::new()
-        .route("/health", get(health))
-        .route("/api/svg", post(svg))
+        .route("/health", get(health_handler))
+        .route("/api/svg", post(svg_handler))
         .with_state(StubState {
-            health: Arc::clone(&health),
-            posts: Arc::clone(&posts),
+            health: Arc::clone(&health_state),
+            posts: Arc::clone(&post_count),
         });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -87,8 +87,8 @@ async fn spawn_stub(health: Value) -> StubEngine {
     });
     StubEngine {
         url: format!("http://{addr}"),
-        health,
-        posts,
+        health: health_state,
+        posts: post_count,
     }
 }
 
