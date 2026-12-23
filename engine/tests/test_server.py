@@ -277,9 +277,10 @@ def test_idle_unload_drops_the_model_after_the_timeout():
     ref = weakref.ref(model)
     engine.attach(model)
     del model
-    assert engine.maybe_unload_idle(now=engine._last_used + 59) is False
+    last_used = engine._last_used
+    assert engine.maybe_unload_idle(now=last_used + 59) is False
     assert engine.loaded and engine.state == "loaded"
-    assert engine.maybe_unload_idle(now=engine._last_used + 60) is True
+    assert engine.maybe_unload_idle(now=last_used + 60) is True
     assert engine.loaded is False
     assert engine.state == "idle"
     assert ref() is None, "gc.collect breaks the embedding-cache closure cycle"

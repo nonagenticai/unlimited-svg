@@ -378,7 +378,10 @@ class SvgEngine:
                 return False
             current = time.monotonic() if now is None else now
             idle_for = current - self._last_used
-            if idle_for < self._idle_unload_secs:
+            # Monotonic timestamps are large floats; adding the threshold and
+            # subtracting again can land a few ULPs under it. Treat the exact
+            # boundary as elapsed.
+            if idle_for + 1e-6 < self._idle_unload_secs:
                 return False
             self._model = None
             self._idle_unloads += 1
