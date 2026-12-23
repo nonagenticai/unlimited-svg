@@ -46,13 +46,15 @@ fn config_with_limits(
     })
 }
 
+type SvgFailure = Option<(u16, Option<String>, Value)>;
+
 #[derive(Clone)]
 struct StubState {
     health: Arc<Mutex<Value>>,
     posts: Arc<AtomicUsize>,
     health_delay: Arc<Mutex<Option<Duration>>>,
     svg_delay: Arc<Mutex<Option<Duration>>>,
-    svg_failure: Arc<Mutex<Option<(u16, Option<String>, Value)>>>,
+    svg_failure: Arc<Mutex<SvgFailure>>,
 }
 
 struct StubEngine {
@@ -61,7 +63,7 @@ struct StubEngine {
     posts: Arc<AtomicUsize>,
     health_delay: Arc<Mutex<Option<Duration>>>,
     svg_delay: Arc<Mutex<Option<Duration>>>,
-    svg_failure: Arc<Mutex<Option<(u16, Option<String>, Value)>>>,
+    svg_failure: Arc<Mutex<SvgFailure>>,
 }
 
 /// A stub engine whose `/health` body a test can change between probes, and
