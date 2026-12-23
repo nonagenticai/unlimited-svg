@@ -22,7 +22,7 @@ split the other MLX hosts in this estate use.
 | route | meaning |
 |---|---|
 | `GET /health` | `{"status":"ok","loaded":bool}` — always 200; `loaded` is the signal and is truthful while the model is idle/unloaded |
-| `GET /health/ready` | 200 when the weights are resident **or** the engine is idle/reloading on demand (`loaded` false, `state` `idle`/`reloading`); 503 only during the initial load or when the engine is unreachable |
+| `GET /health/ready` | 200 when the weights are resident **or** the engine is idle/reloading on demand (`loaded` false, `state` `idle`/`reloading`); 503 during the initial load (`loading`), a failed initial load (`error` with the engine's `loading_error`), or when the engine is unreachable |
 | `GET /health/live` | 200 while the process runs |
 | `POST /api/svg?max_tokens=30000&temperature=0` | body = image bytes (**raw** or `multipart/form-data` with a `file` part) |
 
@@ -43,10 +43,14 @@ from memory after that many idle seconds (the result cache and embedding
 generation stay intact). `/health` keeps answering 200 with `loaded: false` and
 `state: "idle"`; a cache hit is still served without reloading, while a cache
 miss reloads the same offline weights on demand under the shared GPU lock
-(`GPU_LOCK_FILE`). Reload failures answer `500` with `loading_error`; a busy GPU
-lock answers `503` with `Retry-After`. A request that triggers a cold reload is
-bounded by the same `UNLIMITED_SVG_REQUEST_TIMEOUT_S` ceiling as the render, so
-leave room for both.
+(`GPU_LOCK_FILE`), taking ONE lock acquisition across reload and render. Reload
+failures answer `500` with `loading_error`; a busy GPU lock answers `503` with
+`Retry-After`. A request that triggers a cold reload is bounded by the same
+`UNLIMITED_SVG_REQUEST_TIMEOUT_S` ceiling as the render, and a request that
+outlives that ceiling answers `504` (`engine_timeout`), distinct from a `502`
+(`engine_unreachable`). A failed initial load is reported as `state: "error"`
+with `loading_error` on `/health/ready`; the supervisor restarts the child with
+exponential backoff (reset after a healthy run).
 
 ## Configuration
 

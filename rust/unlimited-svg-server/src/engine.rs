@@ -6,8 +6,8 @@
 //! Metal work. The engine never binds a public interface, so the tailnet ACL has
 //! nothing to open on its port.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::process::{Child, Command};
@@ -25,11 +25,13 @@ const SUPERVISE_INTERVAL: Duration = Duration::from_secs(1);
 /// The engine's `/health` reports `loaded` plus (newer engines) `state`
 /// (`loaded|idle|loading|error`). The front folds that into a small state
 /// machine so readiness and request forwarding agree:
-///   * `InitialLoading` and `Unreachable` are the only states that answer
-///     `engine_not_loaded` when a render is requested.
+///   * `InitialLoading`, `Error` and `Unreachable` are the only states that
+///     answer `engine_not_loaded` when a render is requested.
 ///   * `Loaded` has the weights resident.
 ///   * `Idle` is warm-but-unloaded and `Reloading` is an on-demand reload in
 ///     flight; both accept a POST because the engine reloads inside it.
+///   * `Error` is a failed initial load; `/health/ready` surfaces the engine's
+///     `loading_error` and the supervisor restarts the child with backoff.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EngineState {
@@ -38,6 +40,7 @@ pub enum EngineState {
     Idle = 2,
     Reloading = 3,
     Unreachable = 4,
+    Error = 5,
 }
 
 impl EngineState {
@@ -47,6 +50,7 @@ impl EngineState {
             2 => Self::Idle,
             3 => Self::Reloading,
             4 => Self::Unreachable,
+            5 => Self::Error,
             _ => Self::InitialLoading,
         }
     }
@@ -58,6 +62,7 @@ impl EngineState {
             Self::Idle => "idle",
             Self::Reloading => "reloading",
             Self::Unreachable => "unreachable",
+            Self::Error => "error",
         }
     }
 
@@ -75,6 +80,8 @@ pub enum EngineError {
     NotLoaded,
     /// The engine process answered nothing at all.
     Unreachable(String),
+    /// The engine did not answer within the request ceiling.
+    Timeout(String),
     /// The engine answered with a non-2xx status; the body is the engine's own.
     Upstream(u16, String),
 }
@@ -84,8 +91,56 @@ impl std::fmt::Display for EngineError {
         match self {
             Self::NotLoaded => write!(f, "engine_not_loaded"),
             Self::Unreachable(why) => write!(f, "engine_unreachable: {why}"),
+            Self::Timeout(why) => write!(f, "engine_timeout: {why}"),
             Self::Upstream(code, why) => write!(f, "engine_status_{code}: {why}"),
         }
+    }
+}
+
+/// Restart backoff for the supervised child: 1s doubling to 30s, reset once
+/// the child has reported a healthy run.
+struct RestartBackoff {
+    next: Duration,
+}
+
+impl RestartBackoff {
+    fn new() -> Self {
+        Self {
+            next: Duration::from_secs(1),
+        }
+    }
+
+    fn delay(&self) -> Duration {
+        self.next
+    }
+
+    fn advance(&mut self) {
+        self.next = (self.next * 2).min(Duration::from_secs(30));
+    }
+
+    fn reset(&mut self) {
+        self.next = Duration::from_secs(1);
+    }
+}
+
+/// Fires once when a child misses its ready deadline, so the supervisor logs
+/// and restarts a wedged startup instead of spamming every tick.
+struct ReadyDeadline {
+    at: Instant,
+    fired: bool,
+}
+
+impl ReadyDeadline {
+    fn new(at: Instant) -> Self {
+        Self { at, fired: false }
+    }
+
+    fn expired(&mut self, now: Instant) -> bool {
+        if !self.fired && now >= self.at {
+            self.fired = true;
+            return true;
+        }
+        false
     }
 }
 
@@ -96,6 +151,8 @@ pub struct Engine {
     /// Set once the engine has answered loaded/idle; lets a `loading` report
     /// after that be recognised as an on-demand reload rather than startup.
     ever_loaded: AtomicBool,
+    /// The engine's `loading_error` when it reported an initial-load failure.
+    loading_error: Mutex<Option<String>>,
 }
 
 impl Engine {
@@ -110,12 +167,24 @@ impl Engine {
             client,
             state: AtomicU8::new(EngineState::InitialLoading as u8),
             ever_loaded: AtomicBool::new(false),
+            loading_error: Mutex::new(None),
         }
     }
 
     /// The current engine state, as last observed by a probe.
     pub fn state(&self) -> EngineState {
         EngineState::from_u8(self.state.load(Ordering::Relaxed))
+    }
+
+    /// The engine's last reported initial-load failure, if it is in `Error`.
+    pub fn loading_error(&self) -> Option<String> {
+        self.loading_error.lock().ok().and_then(|err| err.clone())
+    }
+
+    fn set_loading_error(&self, error: Option<String>) {
+        if let Ok(mut slot) = self.loading_error.lock() {
+            *slot = error;
+        }
     }
 
     /// `true` while the weights are resident. The committed `/health` contract
@@ -156,17 +225,33 @@ impl Engine {
     }
 
     /// Restart loop: one engine process at a time, exponential backoff on exit.
-    /// A wedged-but-alive engine is not restarted here — its request timeout is
-    /// the request's own; only an exit restarts it.
+    /// A healthy child always gets the minimum backoff if it later exits. An
+    /// initial load that reports `error` or misses `ready_timeout` is restarted
+    /// (the failed state is surfaced on `/health/ready` in between); a
+    /// wedged-but-loaded engine is not restarted here — its request timeout is
+    /// the request's own.
     async fn run_supervised(self: Arc<Self>) {
-        let mut backoff = Duration::from_secs(1);
+        let mut backoff = RestartBackoff::new();
         loop {
             match self.spawn_child().await {
                 Ok(mut child) => {
                     tracing::info!(pid = child.id(), "unlimited-svg engine started");
-                    let healthy_at = Instant::now() + self.cfg.ready_timeout;
+                    let mut deadline = ReadyDeadline::new(Instant::now() + self.cfg.ready_timeout);
+                    let mut healthy = false;
                     loop {
                         self.probe().await;
+                        if !healthy && self.state() == EngineState::Error {
+                            tracing::error!(
+                                error = self.loading_error().as_deref().unwrap_or("unknown"),
+                                "engine initial load failed; restarting"
+                            );
+                            let _ = child.kill().await;
+                            break;
+                        }
+                        if !healthy && self.state().can_forward() {
+                            healthy = true;
+                            backoff.reset();
+                        }
                         match child.try_wait() {
                             Ok(Some(status)) => {
                                 tracing::error!(%status, "engine exited");
@@ -180,12 +265,13 @@ impl Engine {
                                 break;
                             }
                         }
-                        if !self.ever_loaded.load(Ordering::Relaxed) && Instant::now() >= healthy_at
-                        {
+                        if !healthy && deadline.expired(Instant::now()) {
                             tracing::error!(
-                                "engine did not report loaded within {:?}; keeping it running",
+                                "engine did not report loaded within {:?}; restarting",
                                 self.cfg.ready_timeout
                             );
+                            let _ = child.kill().await;
+                            break;
                         }
                         tokio::time::sleep(SUPERVISE_INTERVAL).await;
                     }
@@ -194,8 +280,8 @@ impl Engine {
                     tracing::error!(error = %err, "failed to spawn the engine");
                 }
             }
-            tokio::time::sleep(backoff).await;
-            backoff = (backoff * 2).min(Duration::from_secs(30));
+            tokio::time::sleep(backoff.delay()).await;
+            backoff.advance();
         }
     }
 
@@ -253,8 +339,11 @@ impl Engine {
                 }
             }
             // A failed idle reload reports `error`; the engine is still up and
-            // retries on the next cache miss, so keep forwarding.
+            // retries on the next cache miss, so keep forwarding. A failed
+            // INITIAL load has no warm cache to fall back on: surface it as a
+            // distinct state instead of pretending it is still loading.
             Some("error") if ever_loaded => EngineState::Idle,
+            Some("error") => EngineState::Error,
             // Older engines have no `state`; `loaded: false` is startup.
             _ => EngineState::InitialLoading,
         }
@@ -273,23 +362,37 @@ impl Engine {
             Ok(resp.json::<serde_json::Value>().await.ok())
         })
         .await;
-        let next = match attempt {
-            Ok(Ok(Some(body))) => self.classify_health(&body),
-            Ok(Ok(None)) => EngineState::Unreachable,
+        let (next, next_error) = match attempt {
+            Ok(Ok(Some(body))) => {
+                let state = self.classify_health(&body);
+                let error = if state == EngineState::Error {
+                    body.get("loading_error")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                } else {
+                    None
+                };
+                (state, Some(error))
+            }
+            Ok(Ok(None)) => (EngineState::Unreachable, Some(None)),
             Ok(Err(err)) => {
                 tracing::debug!(error = %err, "engine health unreachable");
-                EngineState::Unreachable
+                (EngineState::Unreachable, Some(None))
             }
             Err(_) => {
                 // A cold load or a long render can hold the Python GIL past
                 // the probe budget; a timeout is not proof the engine is gone.
-                // Keep the previous state instead of demoting a loaded or idle
-                // engine and rejecting its next request.
+                // Keep the previous state (and any loading_error) instead of
+                // demoting a loaded or idle engine and rejecting its next
+                // request.
                 let current = self.state();
                 tracing::debug!(state = current.as_str(), "engine health timed out");
-                current
+                (current, None)
             }
         };
+        if let Some(error) = next_error {
+            self.set_loading_error(error);
+        }
         let previous = EngineState::from_u8(self.state.swap(next as u8, Ordering::Relaxed));
         self.ever_loaded
             .store(next.can_forward(), Ordering::Relaxed);
@@ -320,12 +423,9 @@ impl Engine {
             .body(image)
             .send()
             .await
-            .map_err(|err| EngineError::Unreachable(err.to_string()))?;
+            .map_err(request_error)?;
         let status = answer.status().as_u16();
-        let text = answer
-            .text()
-            .await
-            .map_err(|err| EngineError::Unreachable(err.to_string()))?;
+        let text = answer.text().await.map_err(request_error)?;
         let body = serde_json::from_str(&text)
             .unwrap_or_else(|_| serde_json::json!({ "error": text.trim() }));
         if (200..300).contains(&status) {
@@ -333,6 +433,17 @@ impl Engine {
         } else {
             Err(EngineError::Upstream(status, text))
         }
+    }
+}
+
+/// A request timeout is a 504 (`Timeout`), not a 502 (`Unreachable`): the
+/// engine may still be working through a reload + render under its own
+/// ceiling, and the caller should know the difference.
+fn request_error(err: reqwest::Error) -> EngineError {
+    if err.is_timeout() {
+        EngineError::Timeout(err.to_string())
+    } else {
+        EngineError::Unreachable(err.to_string())
     }
 }
 
@@ -344,4 +455,47 @@ fn loopback_port(url: &str) -> String {
         .unwrap_or_default()
         .trim_end_matches('/')
         .to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backoff_doubles_caps_and_resets_after_a_healthy_run() {
+        let mut backoff = RestartBackoff::new();
+        assert_eq!(backoff.delay(), Duration::from_secs(1));
+        backoff.advance();
+        assert_eq!(backoff.delay(), Duration::from_secs(2));
+        backoff.advance();
+        assert_eq!(backoff.delay(), Duration::from_secs(4));
+        for _ in 0..10 {
+            backoff.advance();
+        }
+        assert_eq!(backoff.delay(), Duration::from_secs(30));
+        // A healthy run drops the next restart back to one second.
+        backoff.reset();
+        assert_eq!(backoff.delay(), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn ready_deadline_fires_once_not_every_tick() {
+        let deadline_at = Instant::now() + Duration::from_secs(10);
+        let mut deadline = ReadyDeadline::new(deadline_at);
+        assert!(!deadline.expired(deadline_at - Duration::from_secs(1)));
+        assert!(deadline.expired(deadline_at));
+        assert!(!deadline.expired(deadline_at + Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn timeout_errors_are_distinct_from_unreachable() {
+        assert_eq!(
+            EngineError::Timeout("slow".into()).to_string(),
+            "engine_timeout: slow"
+        );
+        assert_eq!(
+            EngineError::Unreachable("gone".into()).to_string(),
+            "engine_unreachable: gone"
+        );
+    }
 }

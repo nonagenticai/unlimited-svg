@@ -3,7 +3,8 @@
 One process, one model, one request at a time. The front owns the public socket
 and the queue; this server binds loopback only and does exactly three things:
 
-    GET  /health   -> {"status": "ok", "loaded": bool, "state": str}
+    GET  /health   -> {"status": "ok", "loaded": bool, "state": str,
+                       "idle_unloads": int, "reloads": int} (+ loading_error on error)
     POST /api/svg  -> body = raw image bytes; ?max_tokens=&temperature=
 
 The model is loaded EAGERLY at startup on a background thread. The previous
@@ -11,7 +12,9 @@ server built it on the first request, which made `loaded` false for hours after
 a restart and made readiness meaningless; here a 200 with `loaded: true` means
 the weights are resident. When `UNLIMITED_SVG_IDLE_UNLOAD_SECS` is non-zero the
 weights are dropped after that many idle seconds and loaded again on demand
-under the shared GPU lock; cached renders still work while unloaded.
+under the shared GPU lock; cached renders still work while unloaded. A cache
+miss takes ONE GPU lock acquisition across reload + render, and the startup
+load takes the same lock while serialized with requests.
 """
 
 from __future__ import annotations
@@ -50,6 +53,14 @@ class GpuBusyError(RuntimeError):
     def __init__(self, path: str, waited_secs: int) -> None:
         super().__init__(f"gpu busy: another MLX service holds {path} (waited {waited_secs} s)")
         self.retry_after_secs = max(1, waited_secs)
+
+
+def _utc_timestamp() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _log(message: str) -> None:
+    print(f"{_utc_timestamp()} unlimited-svg-engine: {message}", flush=True)
 
 
 def _acquire_gpu_lock(path: str | None, wait_secs: int) -> int | None:
@@ -200,6 +211,8 @@ class SvgEngine:
         self._last_used = time.monotonic()
         self._loaded_once = False
         self._reloading = False
+        self._idle_unloads = 0
+        self._reloads = 0
         self._stop_watchdog = threading.Event()
         self._idle_unload_secs = (
             float(_env_int("UNLIMITED_SVG_IDLE_UNLOAD_SECS", 0))
@@ -263,6 +276,14 @@ class SvgEngine:
     def idle_unload_secs(self) -> float:
         return self._idle_unload_secs
 
+    @property
+    def idle_unloads(self) -> int:
+        return self._idle_unloads
+
+    @property
+    def reloads(self) -> int:
+        return self._reloads
+
     def attach(self, model: Any) -> None:
         """Give the engine a ready model (a test double, or a preloaded one)."""
         with self._lock:
@@ -274,43 +295,67 @@ class SvgEngine:
             self._loaded_once = True
             self._last_used = time.monotonic()
 
-    def load(self) -> None:
-        """Build the model. Idempotent and safe to run on a thread."""
-        try:
-            model = load_model(self._precision)
-        except Exception as exc:  # surfaced on /health, never swallowed
-            with self._lock:
-                self._loading_error = str(exc)
-            raise
-        self.attach(model)
-        _clear_mlx_cache()
+    def _load_locked(self, *, gpu_lock_held: bool) -> None:
+        """Load the weights while the caller holds `_lock` and `_model` is None.
 
-    def _ensure_loaded_locked(self) -> None:
-        """Reload an idle-unloaded model. The caller holds `_lock`.
-
-        The weights are the same offline checkpoint, so `_model_generation` and
-        the result cache survive; only the Metal work needs the shared GPU
-        flock. `_model` is assigned only after a successful load.
+        Takes the shared GPU lock unless the caller already holds it (a
+        cache-miss request holds ONE acquisition across reload + render). A
+        failed weight load records `loading_error`; a busy GPU lock during an
+        on-demand reload does not (the engine stays idle and retryable).
         """
-        if self._model is not None:
-            return
-        self._reloading = True
-        self._loading_error = None
+        was_loaded_once = self._loaded_once
+        kind = "reload" if was_loaded_once else "load"
+        started = time.monotonic()
+        _log(f"{kind} start")
         gpu_lock: int | None = None
+        error: Exception | None = None
         try:
-            gpu_lock = _acquire_gpu_lock(self._gpu_lock_file, self._gpu_lock_wait_secs)
-            try:
-                model = load_model(self._precision)
-            except Exception as exc:
-                self._loading_error = str(exc)
-                raise
+            if not gpu_lock_held:
+                gpu_lock = _acquire_gpu_lock(self._gpu_lock_file, self._gpu_lock_wait_secs)
+            model = load_model(self._precision)
             self._model = install_embedding_cache(model, self._embed_cache_entries)
             self._loaded_once = True
             self._last_used = time.monotonic()
             _clear_mlx_cache()
+            if was_loaded_once:
+                self._reloads += 1
+        except Exception as exc:
+            error = exc
+            if not (was_loaded_once and isinstance(exc, GpuBusyError)):
+                self._loading_error = str(exc)
+            raise
         finally:
-            _release_gpu_lock(gpu_lock)
-            self._reloading = False
+            if not gpu_lock_held:
+                _release_gpu_lock(gpu_lock)
+            elapsed = time.monotonic() - started
+            if error is None:
+                _log(f"{kind} ok in {elapsed:.2f}s")
+            else:
+                _log(f"{kind} failed in {elapsed:.2f}s: {error}")
+
+    def load(self) -> None:
+        """Build the model at startup. Idempotent, thread-safe and serialized
+        against requests: the whole load holds `_lock` and the shared GPU lock,
+        so a POST arriving during startup waits for this load instead of
+        starting a second one. Failures stay surfaced on `/health`."""
+        started = time.monotonic()
+        with self._lock:
+            if self._model is not None:
+                return
+            self._reloading = True
+            self._loading_error = None
+            try:
+                self._load_locked(gpu_lock_held=False)
+                # A cold load starts a fresh generation, like attach().
+                self._model_generation += 1
+                self._cache.clear()
+                self._cache_bytes = 0
+            except Exception as exc:
+                self._loading_error = str(exc)
+                raise
+            finally:
+                self._reloading = False
+        _log(f"startup load complete in {time.monotonic() - started:.2f}s")
 
     def maybe_unload_idle(self, now: float | None = None) -> bool:
         """Drop the model if it has been idle for `idle_unload_secs`.
@@ -327,9 +372,15 @@ class SvgEngine:
             if self._model is None:
                 return False
             current = time.monotonic() if now is None else now
-            if current - self._last_used < self._idle_unload_secs:
+            idle_for = current - self._last_used
+            if idle_for < self._idle_unload_secs:
                 return False
             self._model = None
+            self._idle_unloads += 1
+            _log(
+                f"idle unload: dropped model after {idle_for:.1f}s idle "
+                f"(threshold {self._idle_unload_secs:.1f}s)"
+            )
             gc.collect()
             _release_mlx_cache()
             return True
@@ -388,17 +439,25 @@ class SvgEngine:
             cached = self._cache_get(key)
             if cached is not None:
                 return cached, True
-            # A cache miss is the wake-up: load the weights back on demand.
-            self._ensure_loaded_locked()
             image = Image.open(io.BytesIO(image_bytes))
             image.load()
-            # Only the actual GPU work takes the host-wide lock; cache hits
-            # above never wait for another service's render.
-            gpu_lock = _acquire_gpu_lock(self._gpu_lock_file, self._gpu_lock_wait_secs)
+            # A cache miss is the wake-up: load the weights back on demand.
+            # ONE GPU lock acquisition covers reload + render, so a sequence of
+            # co-resident services cannot burn the request budget waiting twice.
+            need_reload = self._model is None
+            if need_reload:
+                self._reloading = True
+                self._loading_error = None
+            gpu_lock: int | None = None
             try:
+                gpu_lock = _acquire_gpu_lock(self._gpu_lock_file, self._gpu_lock_wait_secs)
+                if need_reload:
+                    self._load_locked(gpu_lock_held=True)
                 svg = self._model.generate(image, temperature=temperature, max_tokens=max_tokens)
             finally:
                 _release_gpu_lock(gpu_lock)
+                if need_reload:
+                    self._reloading = False
             self._last_used = time.monotonic()
             self._cache_put(key, svg)
             _clear_mlx_cache()
@@ -430,10 +489,16 @@ def make_handler(engine: SvgEngine) -> type[BaseHTTPRequestHandler]:
 
         def do_GET(self) -> None:  # noqa: N802 — stdlib naming
             if urlsplit(self.path).path == "/health":
-                return self._json(
-                    200,
-                    {"status": "ok", "loaded": engine.loaded, "state": engine.state},
-                )
+                payload: dict[str, Any] = {
+                    "status": "ok",
+                    "loaded": engine.loaded,
+                    "state": engine.state,
+                    "idle_unloads": engine.idle_unloads,
+                    "reloads": engine.reloads,
+                }
+                if engine.loading_error is not None:
+                    payload["loading_error"] = engine.loading_error
+                return self._json(200, payload)
             return self._json(404, {"error": "not found"})
 
         def do_POST(self) -> None:  # noqa: N802 — stdlib naming

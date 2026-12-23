@@ -23,6 +23,10 @@ use unlimited_svg_server::http::{AppState, router};
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\nnot-really-a-png-but-bytes-are-bytes";
 
 fn config(engine_url: String) -> Arc<Config> {
+    config_with_timeout(engine_url, Duration::from_secs(5))
+}
+
+fn config_with_timeout(engine_url: String, request_timeout: Duration) -> Arc<Config> {
     Arc::new(Config {
         port: 0,
         engine_url,
@@ -31,7 +35,7 @@ fn config(engine_url: String) -> Arc<Config> {
         // No child: the stub is already listening.
         engine_spawn: false,
         ready_timeout: Duration::from_secs(2),
-        request_timeout: Duration::from_secs(5),
+        request_timeout,
         queue_timeout: Duration::from_secs(5),
         max_upload: 1024 * 1024,
     })
@@ -41,12 +45,16 @@ fn config(engine_url: String) -> Arc<Config> {
 struct StubState {
     health: Arc<Mutex<Value>>,
     posts: Arc<AtomicUsize>,
+    health_delay: Arc<Mutex<Option<Duration>>>,
+    svg_delay: Arc<Mutex<Option<Duration>>>,
 }
 
 struct StubEngine {
     url: String,
     health: Arc<Mutex<Value>>,
     posts: Arc<AtomicUsize>,
+    health_delay: Arc<Mutex<Option<Duration>>>,
+    svg_delay: Arc<Mutex<Option<Duration>>>,
 }
 
 /// A stub engine whose `/health` body a test can change between probes, and
@@ -54,9 +62,15 @@ struct StubEngine {
 async fn spawn_stub(health_body: Value) -> StubEngine {
     let health_state = Arc::new(Mutex::new(health_body));
     let post_count = Arc::new(AtomicUsize::new(0));
+    let health_delay = Arc::new(Mutex::new(None));
+    let svg_delay = Arc::new(Mutex::new(None));
 
     async fn health_handler(State(stub): State<StubState>) -> Json<Value> {
         let body = stub.health.lock().unwrap().clone();
+        let delay = *stub.health_delay.lock().unwrap();
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
         Json(body)
     }
     async fn svg_handler(
@@ -65,6 +79,10 @@ async fn spawn_stub(health_body: Value) -> StubEngine {
         body: Bytes,
     ) -> Json<Value> {
         stub.posts.fetch_add(1, Ordering::SeqCst);
+        let delay = *stub.svg_delay.lock().unwrap();
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
         Json(json!({
             "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\"/>",
             "bytes": body.len(),
@@ -79,6 +97,8 @@ async fn spawn_stub(health_body: Value) -> StubEngine {
         .with_state(StubState {
             health: Arc::clone(&health_state),
             posts: Arc::clone(&post_count),
+            health_delay: Arc::clone(&health_delay),
+            svg_delay: Arc::clone(&svg_delay),
         });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -89,12 +109,22 @@ async fn spawn_stub(health_body: Value) -> StubEngine {
         url: format!("http://{addr}"),
         health: health_state,
         posts: post_count,
+        health_delay,
+        svg_delay,
     }
 }
 
 impl StubEngine {
     fn set_health(&self, body: Value) {
         *self.health.lock().unwrap() = body;
+    }
+
+    fn set_health_delay(&self, delay: Option<Duration>) {
+        *self.health_delay.lock().unwrap() = delay;
+    }
+
+    fn set_svg_delay(&self, delay: Option<Duration>) {
+        *self.svg_delay.lock().unwrap() = delay;
     }
 
     fn posts(&self) -> usize {
@@ -111,7 +141,10 @@ async fn stub_engine() -> String {
 }
 
 async fn app_against(engine_url: String) -> (axum::Router, Arc<Engine>) {
-    let cfg = config(engine_url);
+    app_against_config(config(engine_url)).await
+}
+
+async fn app_against_config(cfg: Arc<Config>) -> (axum::Router, Arc<Engine>) {
     let engine = Arc::new(Engine::new(Arc::clone(&cfg)));
     let state = AppState {
         engine: Arc::clone(&engine),
@@ -504,7 +537,94 @@ fn an_idle_engine_is_the_only_new_state_that_accepts_requests() {
     assert!(EngineState::Reloading.can_forward());
     assert!(!EngineState::InitialLoading.can_forward());
     assert!(!EngineState::Unreachable.can_forward());
+    assert!(!EngineState::Error.can_forward());
     // `EngineError::NotLoaded` remains the contract string for the two
     // non-forwardable states.
     assert_eq!(EngineError::NotLoaded.to_string(), "engine_not_loaded");
+}
+
+#[tokio::test]
+async fn an_initial_load_error_surfaces_loading_error_and_503_until_recovered() {
+    let stub = spawn_stub(json!({
+        "status": "ok",
+        "loaded": false,
+        "state": "error",
+        "loading_error": "weights missing",
+    }))
+    .await;
+    let (app, engine) = app_against(stub.url.clone()).await;
+
+    engine.refresh().await;
+    assert_eq!(engine.state(), EngineState::Error);
+    assert_eq!(engine.loading_error().as_deref(), Some("weights missing"));
+    assert_eq!(
+        get_json(&app, "/health/ready").await,
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({
+                "status": "error",
+                "loaded": false,
+                "state": "error",
+                "loading_error": "weights missing",
+            })
+        )
+    );
+    // An engine whose first load failed is not a forwardable idle engine.
+    let (status, body) = post_svg(&app).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body["error"], "engine_not_loaded");
+    assert_eq!(stub.posts(), 0);
+
+    // A later successful load clears the error and becomes ready.
+    stub.set_health(json!({ "status": "ok", "loaded": true, "state": "loaded" }));
+    engine.refresh().await;
+    assert_eq!(engine.state(), EngineState::Loaded);
+    assert!(engine.loading_error().is_none());
+    assert_eq!(
+        get_json(&app, "/health/ready").await,
+        (
+            StatusCode::OK,
+            json!({ "status": "ready", "loaded": true, "state": "loaded" })
+        )
+    );
+}
+
+#[tokio::test]
+async fn a_probe_timeout_keeps_the_previous_state() {
+    let stub = spawn_stub(json!({ "status": "ok", "loaded": true, "state": "loaded" })).await;
+    let (app, engine) = app_against(stub.url.clone()).await;
+    engine.refresh().await;
+    assert_eq!(engine.state(), EngineState::Loaded);
+
+    // Longer than the front's 2s probe budget: the probe times out and must
+    // keep the state instead of demoting a loaded engine.
+    stub.set_health_delay(Some(Duration::from_secs(5)));
+    engine.refresh().await;
+    assert_eq!(engine.state(), EngineState::Loaded);
+    assert_eq!(
+        get_json(&app, "/health/ready").await,
+        (
+            StatusCode::OK,
+            json!({ "status": "ready", "loaded": true, "state": "loaded" })
+        )
+    );
+}
+
+#[tokio::test]
+async fn an_engine_request_timeout_is_a_504() {
+    let stub = spawn_stub(json!({ "status": "ok", "loaded": true, "state": "loaded" })).await;
+    stub.set_svg_delay(Some(Duration::from_millis(500)));
+    let cfg = config_with_timeout(stub.url.clone(), Duration::from_millis(100));
+    let (app, engine) = app_against_config(cfg).await;
+    engine.refresh().await;
+    assert_eq!(engine.state(), EngineState::Loaded);
+
+    let (status, body) = post_svg(&app).await;
+    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(body["error"], "engine_timeout");
+    assert_eq!(
+        stub.posts(),
+        1,
+        "the request reached the engine before timing out"
+    );
 }

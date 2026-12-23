@@ -11,6 +11,7 @@ import base64
 import fcntl
 import json
 import os
+import re
 import threading
 import time
 import urllib.error
@@ -96,15 +97,27 @@ def post(base: str, path: str, body: bytes) -> tuple[int, dict]:
         return err.code, json.load(err)
 
 
+def health_body(state: str, loaded: bool, **extra) -> dict:
+    body = {
+        "status": "ok",
+        "loaded": loaded,
+        "state": state,
+        "idle_unloads": 0,
+        "reloads": 0,
+    }
+    body.update(extra)
+    return body
+
+
 def test_health_reports_not_loaded_until_the_model_is_there(server):
     engine, base = server
     status, body = get(base, "/health")
     assert status == 200
-    assert body == {"status": "ok", "loaded": False, "state": "loading"}
+    assert body == health_body("loading", False)
 
     engine.attach(FakeModel())
     status, body = get(base, "/health")
-    assert (status, body) == (200, {"status": "ok", "loaded": True, "state": "loaded"})
+    assert (status, body) == (200, health_body("loaded", True))
 
 
 def test_the_image_renders_and_the_envelope_is_unchanged(server):
@@ -489,28 +502,22 @@ def test_health_state_transitions_through_idle_and_error(make_server, monkeypatc
     monkeypatch.setattr(server_module, "load_model", fake_load)
     engine = SvgEngine(idle_unload_secs=60)
     base = make_server(engine)
-    assert get(base, "/health") == (
-        200,
-        {"status": "ok", "loaded": False, "state": "loading"},
-    )
+    assert get(base, "/health") == (200, health_body("loading", False))
     engine.attach(FakeModel())
-    assert get(base, "/health") == (
-        200,
-        {"status": "ok", "loaded": True, "state": "loaded"},
-    )
+    assert get(base, "/health") == (200, health_body("loaded", True))
     assert engine.maybe_unload_idle(now=engine._last_used + 61) is True
-    assert get(base, "/health") == (200, {"status": "ok", "loaded": False, "state": "idle"})
+    assert get(base, "/health") == (200, health_body("idle", False, idle_unloads=1))
     status, body = post(base, "/api/svg?max_tokens=64&temperature=0", PNG_1X1)
     assert status == 500
     assert body == {"error": "weights missing", "loading_error": "weights missing"}
-    assert get(base, "/health") == (200, {"status": "ok", "loaded": False, "state": "error"})
+    assert get(base, "/health") == (
+        200,
+        health_body("error", False, idle_unloads=1, loading_error="weights missing"),
+    )
     fail["on"] = False
     status, body = post(base, "/api/svg?max_tokens=64&temperature=0", PNG_1X1)
     assert status == 200 and body["cached"] is False
-    assert get(base, "/health") == (
-        200,
-        {"status": "ok", "loaded": True, "state": "loaded"},
-    )
+    assert get(base, "/health") == (200, health_body("loaded", True, idle_unloads=1, reloads=1))
 
 
 def test_health_reports_loading_during_a_reload(make_server, monkeypatch):
@@ -538,10 +545,245 @@ def test_health_reports_loading_during_a_reload(make_server, monkeypatch):
         assert started.wait(1)
         assert get(base, "/health") == (
             200,
-            {"status": "ok", "loaded": False, "state": "loading"},
+            health_body("loading", False, idle_unloads=1),
         )
     finally:
         release.set()
         worker.join(5)
     assert result["r"][0] == 200
     assert engine.state == "loaded"
+
+
+def test_startup_load_takes_the_shared_gpu_lock(tmp_path, monkeypatch):
+    path = tmp_path / "gpu.lock"
+    called = []
+    monkeypatch.setattr(
+        server_module, "load_model", lambda precision: called.append(precision) or FakeModel()
+    )
+    holder = os.open(path, os.O_CREAT | os.O_RDWR, 0o644)
+    fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    engine = SvgEngine(gpu_lock_file=str(path), gpu_lock_wait_secs=0)
+    try:
+        with pytest.raises(GpuBusyError):
+            engine.load()
+        assert called == []
+        assert engine.loaded is False
+        assert engine.state == "error"
+        assert engine.loading_error is not None
+        assert "gpu busy" in engine.loading_error
+    finally:
+        fcntl.flock(holder, fcntl.LOCK_UN)
+        os.close(holder)
+
+
+def test_startup_load_waits_for_the_shared_gpu_lock(tmp_path, monkeypatch):
+    path = tmp_path / "gpu.lock"
+    monkeypatch.setattr(server_module, "load_model", lambda precision: FakeModel())
+    holder = os.open(path, os.O_CREAT | os.O_RDWR, 0o644)
+    fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    engine = SvgEngine(gpu_lock_file=str(path), gpu_lock_wait_secs=3)
+    errors: list[BaseException] = []
+    worker = threading.Thread(target=lambda: _record(errors, engine.load))
+    worker.start()
+    try:
+        time.sleep(0.15)
+        assert worker.is_alive(), "startup load must wait while the GPU lock is held"
+        assert engine.loaded is False
+    finally:
+        fcntl.flock(holder, fcntl.LOCK_UN)
+        os.close(holder)
+        worker.join(3)
+    assert errors == []
+    assert engine.loaded is True
+    assert engine.state == "loaded"
+
+
+def _record(errors: list[BaseException], fn) -> None:
+    try:
+        fn()
+    except BaseException as exc:  # noqa: BLE001 — re-raised by the test's assertion
+        errors.append(exc)
+
+
+def test_concurrent_post_during_startup_waits_for_the_single_load(make_server, monkeypatch):
+    started = threading.Event()
+    release = threading.Event()
+    calls: list[str] = []
+
+    def slow_load(precision):
+        calls.append(precision)
+        started.set()
+        assert release.wait(3)
+        return FakeModel()
+
+    monkeypatch.setattr(server_module, "load_model", slow_load)
+    engine = SvgEngine()
+    base = make_server(engine)
+    load_errors: list[BaseException] = []
+    loader = threading.Thread(target=lambda: _record(load_errors, engine.load))
+    loader.start()
+    assert started.wait(1)
+    results: dict[str, tuple[int, dict]] = {}
+    posts = [
+        threading.Thread(
+            target=lambda name=name: results.setdefault(
+                name, post(base, "/api/svg?max_tokens=64&temperature=0", PNG_1X1)
+            )
+        )
+        for name in ("first", "second")
+    ]
+    for thread in posts:
+        thread.start()
+    try:
+        time.sleep(0.2)
+        assert calls == ["q8"], "a POST during startup must wait, not start a second load"
+    finally:
+        release.set()
+        loader.join(3)
+        for thread in posts:
+            thread.join(5)
+    assert load_errors == []
+    assert calls == ["q8"]
+    assert sorted(name for name in results) == ["first", "second"]
+    for status, body in results.values():
+        assert status == 200, body
+        assert body["svg"].startswith("<svg")
+    assert engine.loaded is True
+
+
+def test_concurrent_cache_miss_reload_is_single_flight(monkeypatch):
+    started = threading.Event()
+    release = threading.Event()
+    calls: list[str] = []
+
+    def slow_load(precision):
+        calls.append(precision)
+        started.set()
+        assert release.wait(3)
+        return FakeModel()
+
+    monkeypatch.setattr(server_module, "load_model", slow_load)
+    engine = SvgEngine(idle_unload_secs=60)
+    engine.attach(FakeModel())
+    engine.generate_cached(PNG_1X1, 32, 0.0)
+    assert engine.maybe_unload_idle(now=engine._last_used + 61) is True
+    results: dict[str, tuple[str, bool]] = {}
+    errors: list[BaseException] = []
+    workers = [
+        threading.Thread(
+            target=lambda tokens=tokens: results.setdefault(
+                f"tokens-{tokens}",
+                _guarded(errors, engine.generate_cached, PNG_1X1, tokens, 0.0),
+            )
+        )
+        for tokens in (64, 128)
+    ]
+    for thread in workers:
+        thread.start()
+    try:
+        assert started.wait(1)
+        time.sleep(0.2)
+        assert calls == ["q8"], "only one reload may be in flight"
+    finally:
+        release.set()
+        for thread in workers:
+            thread.join(5)
+    assert errors == []
+    assert calls == ["q8"]
+    assert results["tokens-64"][1] is False
+    assert results["tokens-128"][1] is False
+    assert engine.state == "loaded"
+    assert engine.reloads == 1
+
+
+def _guarded(errors, fn, *args):
+    try:
+        return fn(*args)
+    except BaseException as exc:  # noqa: BLE001 — reported by the test
+        errors.append(exc)
+        raise
+
+
+def test_cache_miss_reload_and_render_share_one_gpu_lock_acquisition(tmp_path, monkeypatch):
+    path = tmp_path / "gpu.lock"
+    acquisitions: list[str] = []
+    original_acquire = server_module._acquire_gpu_lock
+    held_during: list[str] = []
+
+    def counting_acquire(lock_path, wait_secs):
+        acquisitions.append(str(lock_path))
+        return original_acquire(lock_path, wait_secs)
+
+    def assert_locked(where: str) -> None:
+        probe = os.open(path, os.O_CREAT | os.O_RDWR, 0o644)
+        try:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            held_during.append(where)
+        finally:
+            os.close(probe)
+
+    def fake_load(precision):
+        assert_locked("load")
+        return LockCheckingModel()
+
+    class LockCheckingModel(FakeModel):
+        def generate(self, image, *, temperature: float, max_tokens: int) -> str:
+            assert_locked("render")
+            return super().generate(image, temperature=temperature, max_tokens=max_tokens)
+
+    monkeypatch.setattr(server_module, "_acquire_gpu_lock", counting_acquire)
+    monkeypatch.setattr(server_module, "load_model", fake_load)
+    engine = SvgEngine(gpu_lock_file=str(path), gpu_lock_wait_secs=1, idle_unload_secs=60)
+    engine.attach(LockCheckingModel())
+    engine.generate_cached(PNG_1X1, 32, 0.0)
+    assert acquisitions == [str(path)], "the initial render takes one lock"
+    acquisitions.clear()
+    held_during.clear()
+    assert engine.maybe_unload_idle(now=engine._last_used + 61) is True
+    svg, cached = engine.generate_cached(PNG_1X1, 64, 0.0)
+    assert svg.startswith("<svg") and cached is False
+    assert acquisitions == [str(path)], "reload + render share ONE GPU lock acquisition"
+    assert held_during == ["load", "render"], "the lock is held across both"
+    assert engine.reloads == 1
+
+
+def test_observability_logs_idle_unload_and_reload(monkeypatch, capsys):
+    monkeypatch.setattr(server_module, "load_model", lambda precision: FakeModel())
+    engine = SvgEngine(idle_unload_secs=60)
+    engine.attach(FakeModel())
+    assert engine.maybe_unload_idle(now=engine._last_used + 61) is True
+    engine.generate_cached(PNG_1X1, 64, 0.0)
+    out = capsys.readouterr().out
+    assert "idle unload: dropped model" in out
+    assert "reload start" in out
+    assert "reload ok in " in out
+    # Every line carries a UTC timestamp.
+    stamp = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z unlimited-svg-engine: ")
+    for line in out.splitlines():
+        assert stamp.match(line), line
+
+
+def test_initial_load_failure_is_surfaced_and_retried_over_http(make_server, monkeypatch):
+    fail = {"on": True}
+
+    def fake_load(precision):
+        if fail["on"]:
+            raise RuntimeError("weights missing")
+        return FakeModel()
+
+    monkeypatch.setattr(server_module, "load_model", fake_load)
+    engine = SvgEngine()
+    base = make_server(engine)
+    with pytest.raises(RuntimeError, match="weights missing"):
+        engine.load()
+    assert engine.state == "error"
+    assert engine.loading_error == "weights missing"
+    assert get(base, "/health") == (
+        200,
+        health_body("error", False, loading_error="weights missing"),
+    )
+    fail["on"] = False
+    status, body = post(base, "/api/svg?max_tokens=64&temperature=0", PNG_1X1)
+    assert status == 200 and body["cached"] is False
+    assert get(base, "/health") == (200, health_body("loaded", True))
