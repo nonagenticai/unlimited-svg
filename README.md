@@ -29,11 +29,14 @@ split the other MLX hosts in this estate use.
 A render answers:
 
 ```json
-{"svg": "<svg …>", "bytes": 28714, "seconds": 85.1}
+{"svg": "<svg …>", "bytes": 28714, "seconds": 85.1, "cached": false}
 ```
 
 One render runs at a time. A second request queues and answers `504` if the wait
-exceeds `UNLIMITED_SVG_QUEUE_TIMEOUT_S`.
+exceeds `UNLIMITED_SVG_QUEUE_TIMEOUT_S`. Identical image bytes with the same
+`max_tokens`, `temperature` and model are answered from a bounded in-process
+cache (`"cached": true`); the process also keeps a small LRU of vision
+embeddings for interleaved images.
 
 ## Configuration
 
@@ -48,6 +51,10 @@ exceeds `UNLIMITED_SVG_QUEUE_TIMEOUT_S`.
 | `UNLIMITED_SVG_REQUEST_TIMEOUT_S` | `900` | one render's ceiling |
 | `UNLIMITED_SVG_QUEUE_TIMEOUT_S` | `1800` | how long a request may wait for the slot |
 | `UNLIMITED_SVG_MAX_UPLOAD_BYTES` | `33554432` | largest accepted image |
+| `UNLIMITED_SVG_PRECISION` | `q8` | engine checkpoint precision (`q8`; matches the published weights) |
+| `UNLIMITED_SVG_CACHE_ENTRIES` | `64` | in-process result-cache entries (`0` disables) |
+| `UNLIMITED_SVG_CACHE_MAX_BYTES` | `33554432` | result-cache byte ceiling |
+| `UNLIMITED_SVG_EMBED_CACHE_ENTRIES` | `8` | vision-embedding LRU entries (`0` disables) |
 
 ## Build and run
 

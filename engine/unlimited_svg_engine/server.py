@@ -14,11 +14,13 @@ the weights are resident.
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -27,6 +29,81 @@ from urllib.parse import parse_qs, urlsplit
 MAX_UPLOAD = 32 * 1024 * 1024
 DEFAULT_MAX_TOKENS = 30_000
 DEFAULT_PORT = 19_213
+# Bounded in-process caches. Generation is deterministic for temperature=0, so
+# the same bytes + parameters must produce the same SVG; anything else is a
+# miss. These are process-local (a restart forgets them) and cheap enough that
+# the public response still carries only the original fields plus `cached`.
+DEFAULT_CACHE_ENTRIES = 64
+DEFAULT_CACHE_MAX_BYTES = 32 * 1024 * 1024
+DEFAULT_EMBED_CACHE_ENTRIES = 8
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return default
+
+
+def _clear_mlx_cache() -> None:
+    """Drop MLX's free-buffer cache after a load or render; best effort so the
+    module still imports and tests run on a machine without MLX."""
+    try:
+        import mlx.core as mx
+
+        mx.clear_cache()
+    except Exception:
+        pass
+
+
+def install_embedding_cache(model: Any, capacity: int) -> Any:
+    """Remember the last `capacity` vision embeddings on the model.
+
+    Upstream keeps exactly one (`cached_key`/`cached_embeds`); an LRU keeps
+    repeated/interleaved images warm without changing the model itself. The
+    embedding is small (~3 MB), so the default of 8 is tens of megabytes.
+    """
+    if capacity <= 0 or not callable(getattr(model, "_embed", None)):
+        return model
+    if getattr(model, "_unlimited_svg_embedding_cache", False):
+        return model
+    original = model._embed
+    entries: OrderedDict[bytes, Any] = OrderedDict()
+    lock = threading.Lock()
+
+    def key_for(canvas: Any) -> bytes | None:
+        try:
+            raw = canvas.tobytes()
+            meta = repr(getattr(canvas, "size", None)).encode("ascii", "replace")
+            return hashlib.sha256(meta + b"\0" + raw).digest()
+        except Exception:
+            return None
+
+    def cached_embed(canvas: Any) -> Any:
+        key = key_for(canvas)
+        if key is not None:
+            with lock:
+                if key in entries:
+                    entries.move_to_end(key)
+                    return entries[key]
+        embeddings = original(canvas)
+        if key is not None:
+            with lock:
+                entries[key] = embeddings
+                entries.move_to_end(key)
+                while len(entries) > capacity:
+                    entries.popitem(last=False)
+        return embeddings
+
+    try:
+        model._embed = cached_embed
+        model._unlimited_svg_embedding_cache = True
+    except Exception:
+        return model
+    return model
 
 
 def load_model(precision: str = "q8") -> Any:
@@ -40,11 +117,35 @@ def load_model(precision: str = "q8") -> Any:
 class SvgEngine:
     """Holds the model and the single lock the whole design rests on."""
 
-    def __init__(self, precision: str | None = None) -> None:
+    def __init__(
+        self,
+        precision: str | None = None,
+        cache_entries: int | None = None,
+        cache_max_bytes: int | None = None,
+        embed_cache_entries: int | None = None,
+    ) -> None:
         self._precision = precision or os.environ.get("UNLIMITED_SVG_PRECISION", "q8")
         self._model: Any | None = None
+        self._model_generation = 0
         self._lock = threading.Lock()
         self._loading_error: str | None = None
+        self._cache_entries = (
+            _env_int("UNLIMITED_SVG_CACHE_ENTRIES", DEFAULT_CACHE_ENTRIES)
+            if cache_entries is None
+            else max(0, cache_entries)
+        )
+        self._cache_max_bytes = (
+            _env_int("UNLIMITED_SVG_CACHE_MAX_BYTES", DEFAULT_CACHE_MAX_BYTES)
+            if cache_max_bytes is None
+            else max(0, cache_max_bytes)
+        )
+        self._embed_cache_entries = (
+            _env_int("UNLIMITED_SVG_EMBED_CACHE_ENTRIES", DEFAULT_EMBED_CACHE_ENTRIES)
+            if embed_cache_entries is None
+            else max(0, embed_cache_entries)
+        )
+        self._cache: OrderedDict[tuple[str, int, float, str, int], str] = OrderedDict()
+        self._cache_bytes = 0
 
     @property
     def loaded(self) -> bool:
@@ -56,7 +157,10 @@ class SvgEngine:
 
     def attach(self, model: Any) -> None:
         """Give the engine a ready model (a test double, or a preloaded one)."""
-        self._model = model
+        self._model = install_embedding_cache(model, self._embed_cache_entries)
+        self._model_generation += 1
+        self._cache.clear()
+        self._cache_bytes = 0
 
     def load(self) -> None:
         """Build the model. Idempotent and safe to run on a thread."""
@@ -65,17 +169,61 @@ class SvgEngine:
         except Exception as exc:  # surfaced on /health, never swallowed
             self._loading_error = str(exc)
             raise
-        self._model = model
+        self.attach(model)
+        _clear_mlx_cache()
 
-    def generate(self, image_bytes: bytes, max_tokens: int, temperature: float) -> str:
+    def _cache_get(self, key: tuple[str, int, float, str, int]) -> str | None:
+        svg = self._cache.pop(key, None)
+        if svg is None:
+            return None
+        self._cache[key] = svg
+        return svg
+
+    def _cache_put(self, key: tuple[str, int, float, str, int], svg: str) -> None:
+        if self._cache_entries <= 0:
+            return
+        size = len(svg.encode("utf-8"))
+        if size > self._cache_max_bytes:
+            return
+        previous = self._cache.pop(key, None)
+        if previous is not None:
+            self._cache_bytes -= len(previous.encode("utf-8"))
+        self._cache[key] = svg
+        self._cache_bytes += size
+        while self._cache and (
+            len(self._cache) > self._cache_entries or self._cache_bytes > self._cache_max_bytes
+        ):
+            _, evicted = self._cache.popitem(last=False)
+            self._cache_bytes -= len(evicted.encode("utf-8"))
+
+    def generate_cached(
+        self, image_bytes: bytes, max_tokens: int, temperature: float
+    ) -> tuple[str, bool]:
         from PIL import Image
 
         if self._model is None:
             raise RuntimeError("model not loaded")
-        image = Image.open(io.BytesIO(image_bytes))
-        image.load()
+        key = (
+            hashlib.sha256(image_bytes).hexdigest(),
+            int(max_tokens),
+            float(temperature),
+            self._precision,
+            self._model_generation,
+        )
         with self._lock:
-            return self._model.generate(image, temperature=temperature, max_tokens=max_tokens)
+            cached = self._cache_get(key)
+            if cached is not None:
+                return cached, True
+            image = Image.open(io.BytesIO(image_bytes))
+            image.load()
+            svg = self._model.generate(image, temperature=temperature, max_tokens=max_tokens)
+            self._cache_put(key, svg)
+            _clear_mlx_cache()
+            return svg, False
+
+    def generate(self, image_bytes: bytes, max_tokens: int, temperature: float) -> str:
+        svg, _ = self.generate_cached(image_bytes, max_tokens, temperature)
+        return svg
 
 
 def make_handler(engine: SvgEngine) -> type[BaseHTTPRequestHandler]:
@@ -111,7 +259,7 @@ def make_handler(engine: SvgEngine) -> type[BaseHTTPRequestHandler]:
                 max_tokens = int(query.get("max_tokens", [str(DEFAULT_MAX_TOKENS)])[-1])
                 temperature = float(query.get("temperature", ["0"])[-1])
                 started = time.perf_counter()
-                svg = engine.generate(data, max_tokens, temperature)
+                svg, cached = engine.generate_cached(data, max_tokens, temperature)
                 elapsed = time.perf_counter() - started
                 return self._json(
                     200,
@@ -119,6 +267,7 @@ def make_handler(engine: SvgEngine) -> type[BaseHTTPRequestHandler]:
                         "svg": svg,
                         "bytes": len(svg.encode("utf-8")),
                         "seconds": round(elapsed, 2),
+                        "cached": cached,
                     },
                 )
             except Exception as exc:  # the message is the caller's only debug

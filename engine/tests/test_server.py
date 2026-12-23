@@ -15,7 +15,7 @@ import urllib.request
 
 import pytest
 
-from unlimited_svg_engine.server import SvgEngine, serve
+from unlimited_svg_engine.server import SvgEngine, install_embedding_cache, serve
 
 # A valid 1x1 PNG: enough for Pillow to open, which is all the engine parses.
 PNG_1X1 = base64.b64decode(
@@ -114,3 +114,60 @@ def test_a_generation_failure_is_500_with_the_message(server):
     status, body = post(base, "/api/svg", PNG_1X1)
     assert status == 500
     assert body["error"] == "decoder stopped after 12 tokens"
+
+
+def test_a_repeated_image_is_answered_from_the_cache(server):
+    engine, base = server
+    engine.attach(FakeModel())
+    status, first = post(base, "/api/svg?max_tokens=64&temperature=0", PNG_1X1)
+    assert status == 200 and first["cached"] is False
+    status, second = post(base, "/api/svg?max_tokens=64&temperature=0", PNG_1X1)
+    assert status == 200 and second["cached"] is True
+    assert second["svg"] == first["svg"]
+    assert len(engine._model.calls) == 1  # noqa: SLF001 — the call count is the assertion
+
+
+def test_cache_keys_parameters_and_bounds_entries():
+    engine = SvgEngine(cache_entries=1, cache_max_bytes=1_000_000)
+    engine.attach(FakeModel())
+    first, cached = engine.generate_cached(PNG_1X1, 64, 0.0)
+    assert (first, cached) == (first, False)
+    assert engine.generate_cached(PNG_1X1, 64, 0.0) == (first, True)
+    assert engine.generate_cached(PNG_1X1, 128, 0.0)[1] is False
+    # One entry only: the 64-token result was evicted by the 128-token one.
+    assert engine.generate_cached(PNG_1X1, 64, 0.0)[1] is False
+    assert len(engine._model.calls) == 3  # noqa: SLF001
+
+
+def test_embedding_cache_reuses_multiple_images():
+    class Canvas:
+        def __init__(self, raw: bytes, size: tuple[int, int]) -> None:
+            self._raw = raw
+            self.size = size
+
+        def tobytes(self) -> bytes:
+            return self._raw
+
+    class EmbeddingModel:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def _embed(self, canvas):
+            self.calls += 1
+            return ("embedding", canvas.tobytes())
+
+    model = install_embedding_cache(EmbeddingModel(), capacity=2)
+    a = Canvas(b"a", (1, 1))
+    b = Canvas(b"b", (1, 1))
+    c = Canvas(b"c", (1, 1))
+    assert model._embed(a) == ("embedding", b"a")
+    assert model._embed(b) == ("embedding", b"b")
+    assert model._embed(a) == ("embedding", b"a")
+    assert model.calls == 2
+    assert model._embed(c) == ("embedding", b"c")
+    assert model.calls == 3
+    # `a` was just touched, so `b` is the oldest and was evicted by `c`.
+    assert model._embed(a) == ("embedding", b"a")
+    assert model.calls == 3
+    assert model._embed(b) == ("embedding", b"b")
+    assert model.calls == 4
